@@ -1,0 +1,5 @@
+service: procurement-service
+config_version: "1.7.2"
+SECOND_APPROVAL_THRESHOLD: 50000     # INR
+DELEGATION_ENABLED: true
+RULES_FILE: rules/procurement_rules.yaml

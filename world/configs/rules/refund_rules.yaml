@@ -1,0 +1,9 @@
+rules:
+  - id: R-01
+    template: refund_window
+    params: {days: $REFUND_WINDOW_DAYS, measured_from: delivery_date}
+    implements: [RP2§4.4, RP3§4.4]
+  - id: R-02
+    template: original_method_only
+    params: {enabled: $ORIGINAL_METHOD_ONLY}
+    implements: [RP2§4.1, RP3§4.1]

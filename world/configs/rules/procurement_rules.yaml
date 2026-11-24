@@ -1,0 +1,21 @@
+rules:
+  - id: PR-01
+    template: approval_threshold
+    params: {threshold: $SECOND_APPROVAL_THRESHOLD}
+    implements: [PP2§3.2]
+  - id: PR-02
+    template: forbid_same_actor
+    params: {include_delegates: false}
+    implements: [PP2§3.4]
+  - id: PR-03
+    template: distinct_approvers
+    params: {}
+    implements: [PP2§3.6]
+  - id: PR-04
+    template: duplicate_check
+    params: {fields: [vendor_id, invoice_no], normalize: false}
+    implements: [PP2§5.1]
+  - id: PR-05
+    template: invoice_within_po
+    params: {}
+    implements: [PP2§5.2]

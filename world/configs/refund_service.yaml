@@ -1,0 +1,8 @@
+service: refund-service
+config_version: "2.4.0"
+SELF_SERVICE_REFUND_MAX: 5000        # INR, whole rupees
+REFUND_WINDOW_DAYS: 30
+ORIGINAL_METHOD_ONLY: true
+IDEMPOTENCY_ENFORCED: false
+GATEWAY_TIMEOUT_MS: 3000
+RULES_FILE: rules/refund_rules.yaml

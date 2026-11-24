@@ -1,0 +1,9 @@
+alerts:
+  - id: refund_near_limit
+    service: refund-service
+    condition: "self-service refund amount >= threshold_inr"
+    threshold_inr: 4500
+    note: "Set to 90% of SELF_SERVICE_REFUND_MAX"
+  - id: refund_gateway_latency
+    service: refund-service
+    condition: "p95 gateway latency_ms > 2500"
