@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+*.egg-info/
+build/
+dist/
+agentenv/
+
+# Secrets: API keys live only in .env, never in git
+.env
+
+# Generated data: rebuilt from the seed by the world generator
+world/data/*.db
+runs/
+eval/results/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/

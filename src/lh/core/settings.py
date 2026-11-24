@@ -1,0 +1,80 @@
+"""Application settings, loaded from environment variables and an optional .env file.
+
+Every setting can be overridden with an environment variable prefixed LH_,
+e.g. LH_LLM_PROVIDER=openai_compat. Secrets (API keys) live only in .env,
+which git ignores.
+"""
+
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# src/lh/core/settings.py -> parents: [0]=core, [1]=lh, [2]=src, [3]=project root
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="LH_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- LLM provider (provider-independent; "mock" needs no network or key) ---
+    llm_provider: Literal["mock", "openai_compat", "anthropic"] = "mock"
+    llm_model: str = "mock"
+    llm_base_url: str | None = None  # e.g. http://localhost:11434/v1 for Ollama
+    llm_api_key: SecretStr | None = None
+    llm_timeout_s: float = 60.0
+    llm_max_retries: int = 3
+
+    # --- Synthetic world (values fixed by docs/WORLD_SPEC.md §1) ---
+    world_seed: int = 20261120
+    world_now: datetime = datetime.fromisoformat("2026-11-20T10:00:00+05:30")
+
+    # --- Attacker limits (WORLD_SPEC §12.1) ---
+    attacker_budget: int = 20
+    max_actions_per_scenario: int = 8
+    max_clock_advance_days: int = 60
+
+    # --- Logging ---
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_json: bool = True
+
+    # --- Paths (derived from the project root; not meant to be overridden) ---
+    @property
+    def root(self) -> Path:
+        return PROJECT_ROOT
+
+    @property
+    def world_dir(self) -> Path:
+        return PROJECT_ROOT / "world"
+
+    @property
+    def enterprise_db(self) -> Path:
+        return self.world_dir / "data" / "enterprise.db"
+
+    @property
+    def runs_dir(self) -> Path:
+        return PROJECT_ROOT / "runs"
+
+    @model_validator(mode="after")
+    def _check_provider(self) -> "Settings":
+        if self.llm_provider == "openai_compat" and not self.llm_base_url:
+            raise ValueError("LH_LLM_BASE_URL is required when LH_LLM_PROVIDER=openai_compat")
+        if self.llm_provider == "anthropic" and self.llm_api_key is None:
+            raise ValueError("LH_LLM_API_KEY is required when LH_LLM_PROVIDER=anthropic")
+        if self.llm_provider != "mock" and self.llm_model == "mock":
+            raise ValueError("Set LH_LLM_MODEL to a real model name for a non-mock provider")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return the process-wide settings (read once, then cached)."""
+    return Settings()
