@@ -1,0 +1,24 @@
+services:
+  - id: refund-service
+    engineering_owner: EMP-26
+    business_owner: EMP-1
+    code: [enterprise_repo/services/refund_service.py]
+    config: configs/refund_service.yaml
+    rules: configs/rules/refund_rules.yaml
+    monitoring: configs/monitoring/alerts.yaml
+    apis: ["POST /v1/refunds", "POST /v1/refunds/{id}/approve"]
+    tables: [refunds, orders, payments, chargebacks]
+    tests: [enterprise_repo/tests/test_refund_limits.py, enterprise_repo/tests/test_refund_flow.py]
+  - id: procurement-service
+    engineering_owner: EMP-27
+    business_owner: EMP-7
+    code: [enterprise_repo/services/procurement_service.py]
+    config: configs/procurement_service.yaml
+    rules: configs/rules/procurement_rules.yaml
+    apis: ["POST /v1/pos", "POST /v1/pos/{id}/approve", "POST /v1/invoices"]
+    tables: [purchase_orders, po_approvals, invoices, delegations, employees, vendors]
+    tests: [enterprise_repo/tests/test_procurement_approvals.py, enterprise_repo/tests/test_invoices.py]
+  - id: rule-engine
+    engineering_owner: EMP-26
+    code: [enterprise_repo/services/rule_engine.py]
+    used_by: [refund-service, procurement-service]

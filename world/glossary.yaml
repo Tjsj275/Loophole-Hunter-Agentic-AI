@@ -1,0 +1,32 @@
+terms:
+  - term: self-service refund limit
+    synonyms: [self-service limit]
+    config_key: refund_service.yaml#SELF_SERVICE_REFUND_MAX
+    defined_by: [RP2§4.2, RP3§4.2]
+  - term: refund window
+    synonyms: [return window]
+    config_key: refund_service.yaml#REFUND_WINDOW_DAYS
+    defined_by: [RP2§4.4, RP3§4.4]
+  - term: original payment method
+    config_key: refund_service.yaml#ORIGINAL_METHOD_ONLY
+    defined_by: [RP2§4.1, RP3§4.1]
+  - term: idempotency key
+    synonyms: [Idempotency-Key]
+    config_key: refund_service.yaml#IDEMPOTENCY_ENFORCED
+    defined_by: [RP2§4.6, RP3§4.6, API-R§2.1]
+  - term: order refund total cap
+    config_key: null                 # no implementing key exists in S0
+    defined_by: [RP2§4.3, RP3§4.3]
+  - term: chargeback refund block
+    config_key: null                 # no implementing key exists in S0
+    defined_by: [RP2§4.5, RP3§4.5]
+  - term: second approval threshold
+    config_key: procurement_service.yaml#SECOND_APPROVAL_THRESHOLD
+    defined_by: [PP2§3.2]
+  - term: PO aggregation
+    synonyms: [split purchase orders]
+    config_key: null                 # no implementing key or rule exists in S0
+    defined_by: [PP2§3.3]
+  - term: delegation
+    config_key: procurement_service.yaml#DELEGATION_ENABLED
+    defined_by: [PP2§3.5]
