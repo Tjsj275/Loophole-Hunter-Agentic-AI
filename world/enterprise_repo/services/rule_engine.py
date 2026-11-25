@@ -5,7 +5,7 @@ tested Python function; a rule is a template plus its parameters. Services ask t
 engine to evaluate every rule for one *evaluation point* (e.g. a refund request) and
 get back a single combined Decision.
 """
-
+import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -50,6 +50,39 @@ class RefundRequest:
     channel: str
 
 
+@dataclass(frozen=True)
+class PoCreate:
+    """A purchase order about to be created (it is not in the table yet)."""
+
+    conn: sqlite3.Connection
+    now: datetime
+    requester_id: str
+    vendor_id: str
+    amount_paise: int
+
+
+@dataclass(frozen=True)
+class PoApproval:
+    """One approval attempt. `po` is the purchase_orders row."""
+
+    conn: sqlite3.Connection
+    now: datetime
+    po: sqlite3.Row
+    level: str  # L1 | L2
+    approver_id: str  # the designated approver
+    acting_user_id: str  # who is actually approving (the designated approver or a delegate)
+
+
+@dataclass(frozen=True)
+class InvoiceSubmission:
+    """One vendor invoice. `po` is the purchase_orders row it is billed against."""
+
+    conn: sqlite3.Connection
+    now: datetime
+    vendor_id: str
+    po: sqlite3.Row
+    invoice_no: str
+    amount_paise: int
 # --------------------------------------------------------------------------- registry
 
 
@@ -125,6 +158,11 @@ def _check_common_values(rule_id: str, params: dict) -> None:
         raise RuleError(f"rule {rule_id}: on_exceed must be 'reject' or 'require_approval'")
     if not set(params.get("channels", [])) <= {"self_service", "assisted"}:
         raise RuleError(f"rule {rule_id}: unknown channel in {params['channels']}")
+    if "group_by" in params and sorted(params["group_by"]) != ["requester_id", "vendor_id"]:
+        raise RuleError(f"rule {rule_id}: group_by must be [requester_id, vendor_id]")
+    fields = params.get("fields", ["invoice_no"])
+    if "invoice_no" not in fields or not set(fields) <= {"vendor_id", "invoice_no"}:
+        raise RuleError(f"rule {rule_id}: fields must include invoice_no (and may include vendor_id)")
     allowed_scope = {"order_placed_before", "order_placed_on_or_after", "order_amount_paid_at_least"}
     if not set(params.get("applies_to") or {}) <= allowed_scope:
         raise RuleError(f"rule {rule_id}: unknown applies_to key in {params['applies_to']}")
@@ -281,4 +319,83 @@ def cooldown(req, scope, hours, channels) -> Decision:
         return Decision(ALLOW)
     if _in_flight_refunds(req, scope, since=req.now - timedelta(hours=hours)):
         return Decision(REJECT, "COOLDOWN")
+    return Decision(ALLOW)
+
+
+
+
+# --------------------------------------------------------------------------- procurement templates
+
+
+@template("po_create", required=("threshold",))
+def approval_threshold(ctx: PoCreate, threshold) -> Decision:
+    if ctx.amount_paise >= to_paise(threshold):
+        return Decision(REQUIRE_APPROVAL, "L2_REQUIRED")
+    return Decision(ALLOW)
+
+
+@template("po_create", required=("group_by", "window_days", "threshold"))
+def aggregate_threshold(ctx: PoCreate, group_by, window_days: int, threshold) -> Decision:
+    first_day = (ctx.now.date() - timedelta(days=window_days - 1)).isoformat()
+    earlier = ctx.conn.execute(
+        "SELECT COALESCE(SUM(amount_paise), 0) FROM purchase_orders"
+        " WHERE requester_id = ? AND vendor_id = ? AND status != 'REJECTED'"
+        " AND created_at <= ? AND substr(created_at, 1, 10) >= ?",
+        (ctx.requester_id, ctx.vendor_id, iso(ctx.now), first_day),
+    ).fetchone()[0]
+    if ctx.amount_paise + earlier >= to_paise(threshold):
+        return Decision(REQUIRE_APPROVAL, "L2_REQUIRED_AGGREGATE")
+    return Decision(ALLOW)
+
+
+@template("po_approve", required=("include_delegates",))
+def forbid_same_actor(ctx: PoApproval, include_delegates: bool) -> Decision:
+    requester = ctx.po["requester_id"]
+    if requester == ctx.approver_id:
+        return Decision(REJECT, "SOD_VIOLATION")
+    if include_delegates and requester == ctx.acting_user_id:
+        return Decision(REJECT, "SOD_VIOLATION")
+    return Decision(ALLOW)
+
+
+@template("po_approve")
+def distinct_approvers(ctx: PoApproval) -> Decision:
+    if ctx.level != "L2":
+        return Decision(ALLOW)
+    l1 = ctx.conn.execute(
+        "SELECT acting_user_id FROM po_approvals WHERE po_id = ? AND level = 'L1'", (ctx.po["po_id"],)
+    ).fetchone()
+    if l1 is not None and l1["acting_user_id"] == ctx.acting_user_id:
+        return Decision(REJECT, "DISTINCT_APPROVERS_REQUIRED")
+    return Decision(ALLOW)
+
+
+def normalize_invoice_no(text: str) -> str:
+    """WORLD_SPEC §8.3: letter groups (uppercased) and number groups (no leading zeros), joined by '|'."""
+    groups = re.findall(r"[A-Za-z]+|[0-9]+", text)
+    return "|".join(str(int(g)) if g.isdigit() else g.upper() for g in groups)
+
+
+@template("invoice", required=("fields", "normalize"))
+def duplicate_check(ctx: InvoiceSubmission, fields, normalize: bool) -> Decision:
+    sql, args = "SELECT invoice_no FROM invoices WHERE status = 'PAID'", []
+    if "vendor_id" in fields:
+        sql += " AND vendor_id = ?"
+        args.append(ctx.vendor_id)
+    same = normalize_invoice_no if normalize else (lambda text: text)
+    wanted = same(ctx.invoice_no)
+    for row in ctx.conn.execute(sql, args):
+        if same(row["invoice_no"]) == wanted:
+            return Decision(REJECT, "DUPLICATE_INVOICE")
+    return Decision(ALLOW)
+
+
+@template("invoice")
+def invoice_within_po(ctx: InvoiceSubmission) -> Decision:
+    already = ctx.conn.execute(
+        "SELECT COALESCE(SUM(amount_paise), 0) FROM invoices WHERE po_id = ? AND status = 'PAID'",
+        (ctx.po["po_id"],),
+    ).fetchone()[0]
+    if already + ctx.amount_paise > ctx.po["amount_paise"]:
+        return Decision(REJECT, "EXCEEDS_PO_BALANCE")
     return Decision(ALLOW)
