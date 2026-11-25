@@ -27,6 +27,7 @@ packages = ["src/lh"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers -m 'not llm' --import-mode=importlib"
+pythonpath = ["world/enterprise_repo"]
 markers = [
     "llm: tests that call a real LLM provider (skipped by default; run with -m llm)",
 ]
