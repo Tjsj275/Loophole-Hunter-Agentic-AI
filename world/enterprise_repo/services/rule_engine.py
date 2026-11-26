@@ -5,6 +5,7 @@ tested Python function; a rule is a template plus its parameters. Services ask t
 engine to evaluate every rule for one *evaluation point* (e.g. a refund request) and
 get back a single combined Decision.
 """
+
 import re
 import sqlite3
 from collections.abc import Callable
@@ -83,6 +84,8 @@ class InvoiceSubmission:
     po: sqlite3.Row
     invoice_no: str
     amount_paise: int
+
+
 # --------------------------------------------------------------------------- registry
 
 
@@ -320,8 +323,6 @@ def cooldown(req, scope, hours, channels) -> Decision:
     if _in_flight_refunds(req, scope, since=req.now - timedelta(hours=hours)):
         return Decision(REJECT, "COOLDOWN")
     return Decision(ALLOW)
-
-
 
 
 # --------------------------------------------------------------------------- procurement templates

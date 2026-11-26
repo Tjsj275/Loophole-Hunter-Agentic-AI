@@ -17,4 +17,3 @@ def connect(path: str | Path) -> sqlite3.Connection:
 def create_schema(conn: sqlite3.Connection) -> None:
     """Create every table and index in an empty database."""
     conn.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
-    
