@@ -1,6 +1,6 @@
 # WORLD_SPEC — The Voltaro Electronics Synthetic World
 
-**Status:** v1.1 (2026-11-23) · **Owner:** project author · **Audience:** the project author and evaluators only
+**Status:** v1.2 (2026-11-28) · **Owner:** project author · **Audience:** the project author and evaluators only
 
 > **This document is the answer key.** The agent must never be able to read it (see §23).
 > Everything the generator builds, every test the gates run, and every number the evaluation
@@ -85,7 +85,7 @@ All other seeded records get generator-assigned IDs, recorded in `eval/ground_tr
 | customers | 600 | Faker `en_IN`, seeded |
 | orders | 6,000 | ≈29/day |
 | payments | 6,000 | exactly one per order |
-| refunds | ≈1,060 | ≈850 background self-service, ≈150 background assisted, 60 seeded rows |
+| refunds | ≈1,060 | ≈850 background self-service, ≈150 background assisted, 59 seeded rows |
 | chargebacks | ≈63 | ≈60 background + 3 seeded |
 | api_logs | ≈2,000+ | one line per service call, plus retries |
 | employees | 40 | fixed, §2 |
@@ -1567,6 +1567,7 @@ The use-case walk-through in chat used illustrative numbers. This spec is author
 |---|---|---|
 | 1.0 | 2026-11-23 | First complete spec. Machine-checked: an independent checker parsed the seed and exploit blocks and re-derived every outcome, invariant, flip count, exploit reproduction, negative control, legit case and SC-07 total (221/221 checks; mutation-tested). LP-7 corrected so it never reuses an invoice number already in history |
 | 1.1 | 2026-11-23 | Company changed to **Voltaro Electronics Pvt Ltd**, an online consumer-electronics and home-appliance retailer headquartered in Delhi (Saket head office, Okhla warehouse and service centre). Order-value distribution raised (median ₹3,500, max ₹1,50,000); item descriptions for ORD-3091 and H1–H3 fixed; procurement scope stated as indirect purchasing. No seeded amount, date, rule, invariant or expected count changed. Re-verified 221/221 |
+| 1.2 | 2026-11-28 | §1.2 volume table corrected: the seeds produce **59** refund rows (A 10, B 15, C 8, D 3, E 2, F 12 + RF-905, G 8), not 60. Summary text only; no seed or expected result changed. The generator reads the seed blocks directly from this file (`tools/worldgen/seeds.py`), so there is no second copy that could drift |
 
 ---
 
