@@ -17,6 +17,7 @@ agentenv/
 world/data/*.db
 runs/
 eval/results/
+eval/ground_truth/labels.yaml
 
 # OS / editor
 .DS_Store
