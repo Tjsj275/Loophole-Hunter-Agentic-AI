@@ -189,3 +189,23 @@ def test_same_seed_gives_a_byte_identical_database():
     first, _ = build()
     second, _ = build()
     assert list(first.iterdump()) == list(second.iterdump())
+
+
+@pytest.mark.parametrize(
+    "table, time_column",
+    [
+        ("customers", "created_at"),
+        ("orders", "placed_at"),
+        ("payments", "paid_at"),
+        ("refunds", "requested_at"),
+        ("chargebacks", "opened_at"),
+        ("purchase_orders", "created_at"),
+        ("invoices", "submitted_at"),
+        ("api_logs", "ts"),
+    ],
+)
+def test_rows_are_stored_in_time_order(world, table, time_column):
+    """SQLite's hidden rowid reveals insertion order; it must follow time, never the spec's grouping."""
+    conn, _ = world
+    times = [r[0] for r in conn.execute(f"SELECT {time_column} FROM {table} ORDER BY rowid")]
+    assert times == sorted(times)
