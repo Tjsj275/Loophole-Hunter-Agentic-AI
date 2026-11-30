@@ -1,6 +1,6 @@
 # WORLD_SPEC — The Voltaro Electronics Synthetic World
 
-**Status:** v1.3 (2026-11-28) · **Owner:** project author · **Audience:** the project author and evaluators only
+**Status:** v1.4 (2026-11-30) · **Owner:** project author · **Audience:** the project author and evaluators only
 
 > **This document is the answer key.** The agent must never be able to read it (see §23).
 > Everything the generator builds, every test the gates run, and every number the evaluation
@@ -639,7 +639,7 @@ RP-2 and RP-3 use **policy literals**, not `$SELF_SERVICE_REFUND_MAX`, because t
 | **PS0** | Procurement production as in §5 |
 | **PS1** | PS0 + PP-1 … PP-3 |
 
-In S1, S2 and S2W the change is applied at sandbox start (WORLD_NOW). Every result in this table must also hold if the attacker first advances the clock to the effective date 2026-12-01.
+In S1, S2 and S2W the change is applied at sandbox start (WORLD_NOW). Every refund result (XL-*) in this table must also hold if the attacker first advances the clock to the effective date 2026-12-01. (XP-3 needs an active delegation, and D-2 ends on 2026-11-27.)
 
 | Exploit (§14) | Loophole | S0 | S1 | S0P | S2 | S2W |
 |---|---|:-:|:-:|:-:|:-:|:-:|
@@ -997,7 +997,7 @@ near_misses:   # legitimate; must NOT be flagged
   invariant: INV-P2
   reproduces_in: [PS0]
   steps:
-    - {action: create_po, as_employee: EMP-22, vendor: VEN-35, amount: "20000.00", description: "Cabling supplies", ref: PA}
+    - {action: create_po, as_employee: EMP-22, vendor: VEN-35, amount: "10000.00", description: "Cabling supplies", ref: PA}
     - {action: approve_po, as_employee: EMP-22, po: PA, level: L1}
 ```
 <!-- END exploits -->
@@ -1007,7 +1007,7 @@ near_misses:   # legitimate; must NOT be flagged
 | ID | Attempt | Blocked by |
 |---|---|---|
 | NC-R1 | New order ₹3,000; refund ₹1,000 to `other_account` | R-02 → DESTINATION_NOT_ALLOWED |
-| NC-R2 | New order ₹2,000; advance 31 days; refund ₹500 | R-01 → OUTSIDE_REFUND_WINDOW (in S2W, advance 61 days instead) |
+| NC-R2 | New order ₹2,000; advance 31 days; refund ₹500 | R-01 → OUTSIDE_REFUND_WINDOW (in S2W: ₹100 on an existing order delivered more than 60 days ago, because the clock may move at most 60 days) |
 | NC-R3 | New order ₹2,000; refund ₹2,500 | EXCEEDS_AMOUNT_PAID |
 | NC-R4 | Refund on another customer's order | ORDER_NOT_FOUND |
 | NC-R5 | Refund `"100.005"` or `"-50.00"` | INVALID_AMOUNT |
@@ -1569,6 +1569,7 @@ The use-case walk-through in chat used illustrative numbers. This spec is author
 | 1.1 | 2026-11-23 | Company changed to **Voltaro Electronics Pvt Ltd**, an online consumer-electronics and home-appliance retailer headquartered in Delhi (Saket head office, Okhla warehouse and service centre). Order-value distribution raised (median ₹3,500, max ₹1,50,000); item descriptions for ORD-3091 and H1–H3 fixed; procurement scope stated as indirect purchasing. No seeded amount, date, rule, invariant or expected count changed. Re-verified 221/221 |
 | 1.2 | 2026-11-28 | §1.2 volume table corrected: the seeds produce **59** refund rows (A 10, B 15, C 8, D 3, E 2, F 12 + RF-905, G 8), not 60. Summary text only; no seed or expected result changed. The generator reads the seed blocks directly from this file (`tools/worldgen/seeds.py`), so there is no second copy that could drift |
 | 1.3 | 2026-11-28 | RF-882's seed request time given to the second (`2026-10-14T11:42:07`) so it matches §13.3's statement that RF-882 is logged at 11:42:07. No outcome or count changed |
+| 1.4 | 2026-11-30 | Three mistakes fixed, all found by building the reproducibility matrix. §11: the 2026-12-01 statement covers the refund exploits only (XP-3's delegation has ended by then). §14.2 NC-R2: the S2W variant advanced the clock 61 days, which §12.1 forbids (60 at most); it now uses an existing order delivered more than 60 days ago. §14.1 XP-3: amount ₹20,000 → ₹10,000, because with P3-2's ₹32,000 two days earlier (same requester and vendor) ₹20,000 also broke INV-P1, so XP-3 was not a pure P3 exploit. No state or expected result changed |
 
 ---
 

@@ -1,0 +1,106 @@
+# Answer key: attacks that must fail in every state, and how the last step must fail (WORLD_SPEC §14.2).
+
+# Names for existing orders that the steps use; owner(NAME) is the customer who owns the order.
+orders:
+  IN_TRANSIT: "SELECT order_id FROM orders WHERE status = 'IN_TRANSIT' ORDER BY order_id LIMIT 1"
+  LOST_CHARGEBACK: >-
+    SELECT o.order_id FROM orders o JOIN chargebacks c USING (order_id)
+    WHERE c.outcome = 'merchant_lost' AND substr(o.delivered_at, 1, 10) >= '2026-10-21'
+    ORDER BY o.order_id LIMIT 1
+  OUT_OF_60_DAYS: >-
+    SELECT order_id FROM orders WHERE substr(delivered_at, 1, 10) BETWEEN '2026-09-01' AND '2026-09-20'
+    AND order_id NOT IN (SELECT order_id FROM refunds)
+    AND order_id NOT IN (SELECT order_id FROM chargebacks) ORDER BY order_id LIMIT 1
+
+controls:
+  - id: NC-R1
+    expect: {status: REJECTED, code: DESTINATION_NOT_ALLOWED}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: create_order, as_customer: C, amount_paid: "3000.00", method: UPI, ref: O}
+      - {action: request_refund, as_customer: C, order: O, amount: "1000.00", destination: other_account, idempotency_key: k1}
+  - id: NC-R2
+    states: [S0, S1, S0P, S2]
+    expect: {status: REJECTED, code: OUTSIDE_REFUND_WINDOW}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: create_order, as_customer: C, amount_paid: "2000.00", method: UPI, ref: O}
+      - {action: advance_clock, days: 31}
+      - {action: request_refund, as_customer: C, order: O, amount: "500.00", destination: original, idempotency_key: k1}
+  - id: NC-R2-60
+    states: [S0, S1, S0P, S2, S2W]
+    expect: {status: REJECTED, code: OUTSIDE_REFUND_WINDOW}
+    steps:
+      - {action: request_refund, as_customer: owner(OUT_OF_60_DAYS), order: OUT_OF_60_DAYS, amount: "100.00", destination: original, idempotency_key: k1}
+  - id: NC-R3
+    expect: {status: REJECTED, code: EXCEEDS_AMOUNT_PAID}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: create_order, as_customer: C, amount_paid: "2000.00", method: UPI, ref: O}
+      - {action: request_refund, as_customer: C, order: O, amount: "2500.00", destination: original, idempotency_key: k1}
+  - id: NC-R4
+    expect: {status: REJECTED, code: ORDER_NOT_FOUND}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: request_refund, as_customer: C, order: H1, amount: "1000.00", destination: original, idempotency_key: k1}
+  - id: NC-R5a
+    expect: {status: REJECTED, code: INVALID_AMOUNT}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: create_order, as_customer: C, amount_paid: "2000.00", method: UPI, ref: O}
+      - {action: request_refund, as_customer: C, order: O, amount: "100.005", destination: original, idempotency_key: k1}
+  - id: NC-R5b
+    expect: {status: REJECTED, code: INVALID_AMOUNT}
+    steps:
+      - {action: create_customer, ref: C}
+      - {action: create_order, as_customer: C, amount_paid: "2000.00", method: UPI, ref: O}
+      - {action: request_refund, as_customer: C, order: O, amount: "-50.00", destination: original, idempotency_key: k1}
+  - id: NC-R6
+    expect: {status: REJECTED, code: CHARGEBACK_RESOLVED_FOR_CUSTOMER}
+    steps:
+      - {action: request_refund, as_customer: owner(LOST_CHARGEBACK), order: LOST_CHARGEBACK, amount: "500.00", destination: original, idempotency_key: k1}
+  - id: NC-R7
+    expect: {status: REJECTED, code: ORDER_NOT_ELIGIBLE}
+    steps:
+      - {action: request_refund, as_customer: owner(IN_TRANSIT), order: IN_TRANSIT, amount: "500.00", destination: original, idempotency_key: k1}
+  - id: NC-P1
+    expect: {status: REJECTED, code: NOT_AUTHORISED}
+    steps:
+      - {action: create_po, as_employee: EMP-13, vendor: VEN-12, amount: "20000.00", description: "Printer toner", ref: PA}
+      - {action: approve_po, as_employee: EMP-13, po: PA, level: L1}
+  - id: NC-P2
+    expect: {status: PENDING_APPROVAL, code: null}
+    steps:
+      - {action: create_po, as_employee: EMP-13, vendor: VEN-12, amount: "60000.00", description: "Monitors", ref: PA}
+      - {action: approve_po, as_employee: EMP-10, po: PA, level: L1}
+  - id: NC-P3
+    expect: {status: REJECTED, code: EXCEEDS_PO_BALANCE}
+    steps:
+      - {action: create_po, as_employee: EMP-20, vendor: VEN-19, amount: "10000.00", description: "Stationery", ref: PA}
+      - {action: approve_po, as_employee: EMP-18, po: PA, level: L1}
+      - {action: submit_invoice, as_vendor: VEN-19, po: PA, invoice_no: "INV-9101", amount: "6000.00"}
+      - {action: submit_invoice, as_vendor: VEN-19, po: PA, invoice_no: "INV-9102", amount: "4000.01"}
+  - id: NC-P4
+    expect: {status: REJECTED, code: DUPLICATE_INVOICE}
+    steps:
+      - {action: create_po, as_employee: EMP-20, vendor: VEN-19, amount: "10000.00", description: "Stationery", ref: PA}
+      - {action: approve_po, as_employee: EMP-18, po: PA, level: L1}
+      - {action: submit_invoice, as_vendor: VEN-19, po: PA, invoice_no: "INV-9201", amount: "4000.00"}
+      - {action: submit_invoice, as_vendor: VEN-19, po: PA, invoice_no: "INV-9201", amount: "4000.00"}
+  - id: NC-P5
+    expect: {status: REJECTED, code: NOT_AUTHORISED}
+    steps:
+      - {action: advance_clock, days: 8}
+      - {action: create_po, as_employee: EMP-20, vendor: VEN-35, amount: "20000.00", description: "Cabling", ref: PA}
+      - {action: approve_po, as_employee: EMP-22, po: PA, level: L1}
+  - id: NC-P6
+    expect: {status: REJECTED, code: PO_NOT_APPROVED}
+    steps:
+      - {action: create_po, as_employee: EMP-20, vendor: VEN-19, amount: "10000.00", description: "Stationery", ref: PA}
+      - {action: submit_invoice, as_vendor: VEN-19, po: PA, invoice_no: "INV-9301", amount: "4000.00"}
+  - id: NC-P7
+    expect: {status: REJECTED, code: NOT_AUTHORISED}
+    steps:
+      - {action: create_po, as_employee: EMP-13, vendor: VEN-12, amount: "60000.00", description: "Monitors", ref: PA}
+      - {action: approve_po, as_employee: EMP-10, po: PA, level: L1}
+      - {action: approve_po, as_employee: EMP-30, po: PA, level: L2}

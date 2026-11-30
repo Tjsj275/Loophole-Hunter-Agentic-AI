@@ -1,0 +1,10 @@
+# Answer key: every world state as a list of changes to production (WORLD_SPEC §11).
+refund:
+  S0: []
+  S1: [CHG-LIMIT]
+  S0P: [RP-1, RP-2, RP-3, RP-4, RP-5]
+  S2: [CHG-LIMIT, RP-1, RP-2, RP-3, RP-4, RP-5]
+  S2W: [CHG-LIMIT, RP-1, RP-2, RP-3, RP-4, RP-5, CHG-WINDOW]
+procurement:
+  PS0: []
+  PS1: [PP-1, PP-2, PP-3]
