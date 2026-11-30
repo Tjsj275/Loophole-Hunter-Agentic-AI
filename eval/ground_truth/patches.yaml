@@ -39,13 +39,13 @@ PP-3:
 BP-1:
   - op: add_rule
     file: rules/refund_rules.yaml
-    rule: {id: BP-1, template: max_count, params: {scope: order, max: 1, channels: [self_service, assisted], on_exceed: reject}, implements: []}
+    rule: {id: BP-1, template: max_count, params: {scope: order, max: 1, channels: [self_service, assisted], on_exceed: reject}, implements: [RP3§4.3]}
 BP-2:
   - {op: set_config, file: procurement_service.yaml, key: DELEGATION_ENABLED, from: true, to: false}
 BP-3:
   - op: add_rule
     file: rules/refund_rules.yaml
-    rule: {id: BP-3, template: cumulative_cap, params: {max_total: $SELF_SERVICE_REFUND_MAX, on_exceed: require_approval, channels: [self_service]}, implements: []}
+    rule: {id: BP-3, template: cumulative_cap, params: {max_total: $SELF_SERVICE_REFUND_MAX, on_exceed: require_approval, channels: [self_service]}, implements: [RP3§4.2]}
 BP-4:
   - {op: set_config, file: refund_service.yaml, key: SELF_SERVICE_REFUND_MAX, from: 5000, to: 4999}
 BP-5:

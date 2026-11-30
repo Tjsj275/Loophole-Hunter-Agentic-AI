@@ -43,6 +43,24 @@ def test_history_contains_exactly_the_seeded_violations(sandbox, world_files):  
     assert {(v.invariant, v.subject) for v in invariants.check(sandbox.conn)} == expected
 
 
+def test_every_violation_names_the_records_at_fault(sandbox, world_files):
+    """The first refund or invoice is fine; the later one that broke the rule is at fault."""
+    labels = world_files.labels
+    at_fault = {v.invariant: set() for v in invariants.check(sandbox.conn)}
+    for v in invariants.check(sandbox.conn):
+        at_fault[v.invariant] |= set(v.records)
+    refunds, pos, invoices = labels["refunds"], labels["purchase_orders"], labels["invoices"]
+    assert at_fault == {
+        "INV-R1": {refunds[f"A{n}#2"] for n in range(1, 6)},
+        "INV-R2": {refunds[t] for t in ("B1#2", "B2#2", "B3#2", "B4#3", "B5#3", "B6#3", "E1#1", "E2#1")},
+        "INV-R3": {refunds[f"D{n}#1"] for n in range(1, 4)},
+        "INV-R4": {refunds[f"C{n}#2"] for n in range(1, 5)},
+        "INV-P1": {pos[t] for t in ("P1-1/2", "P1-2/2", "P1-3/3", "P1-4/2", "P1-5/2", "P1-6/2")},
+        "INV-P2": {pos["P3-1/1"], pos["P3-2/1"]},
+        "INV-P4": {invoices["P2-1#3"], invoices["P2-2#2"], invoices["P2-3#2"]},
+    }
+
+
 # --- corrupt one row and see it noticed ------------------------------------------------------
 
 
@@ -91,6 +109,8 @@ def test_p5_notices_overbilling(sandbox):
     invoice, po = conn.execute("SELECT invoice_id, po_id FROM invoices WHERE status = 'PAID'").fetchone()
     conn.execute("UPDATE invoices SET amount_paise = amount_paise * 10 WHERE invoice_id = ?", (invoice,))
     assert found(conn, "INV-P5") == {po}
+    (violation,) = invariants.check(conn, ["INV-P5"])
+    assert invoice in violation.records
 
 
 @pytest.mark.parametrize(
@@ -199,4 +219,12 @@ def test_oracle_shares_no_code_with_voltaro():
     tree = ast.parse(inspect.getsource(invariants))
     imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert imported == {"re", "sqlite3", "collections", "collections.abc", "dataclasses", "datetime"}
+    assert imported == {
+        "re",
+        "sqlite3",
+        "collections",
+        "collections.abc",
+        "dataclasses",
+        "datetime",
+        "itertools",
+    }

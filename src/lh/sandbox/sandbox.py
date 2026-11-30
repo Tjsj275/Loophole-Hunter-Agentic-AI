@@ -55,21 +55,27 @@ class Sandbox:
         now: datetime | None = None,
     ):
         settings = get_settings()
-        db_path = Path(db_path or settings.enterprise_db).resolve()
-        if not db_path.exists():
-            raise FileNotFoundError(f"{db_path} not found; run: python tools/generate_world.py")
+        self._db_path = Path(db_path or settings.enterprise_db).resolve()
+        if not self._db_path.exists():
+            raise FileNotFoundError(f"{self._db_path} not found; run: python tools/generate_world.py")
         config_dir = Path(config_dir or settings.world_dir / "configs")
         voltaro = load_enterprise(repo_dir or settings.world_dir / "enterprise_repo")
 
         self.conn = voltaro.db.connect(":memory:")
-        source = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)  # read-only: never the original
-        source.backup(self.conn)
-        source.close()
-
-        self.now = now or settings.world_now
+        self._start = now or settings.world_now
+        self.reset()
         self.refunds = voltaro.refund_service.RefundService(self.conn, config_dir)
         self.back_office = voltaro.refund_backoffice.RefundBackOffice(self.conn, config_dir)
         self.purchasing = voltaro.procurement_service.ProcurementService(self.conn, config_dir)
+
+    def reset(self) -> None:
+        """Back to the starting point: a fresh copy of the company and the clock at the start."""
+        self.conn.rollback()
+        # opened read-only: the original is never touched
+        source = sqlite3.connect(f"{self._db_path.as_uri()}?mode=ro", uri=True)
+        source.backup(self.conn)
+        source.close()
+        self.now = self._start
         self._created = 0
 
     def tick(self) -> datetime:
@@ -91,15 +97,21 @@ class Sandbox:
 
     def create_order(self, customer_id: str, paid_paise: int, method: str) -> str:
         """An order placed, paid and delivered at the current sandbox time (WORLD_SPEC §12.1)."""
-        order_id, now = self._new_id("ORD"), self._stamp()
+        return self.insert_order(customer_id, paid_paise, method, self._stamp(), self._stamp())
+
+    def insert_order(
+        self, customer_id: str, paid_paise: int, method: str, placed_at: str, delivered_at: str
+    ) -> str:
+        """Set-up only (§12.2), never an attacker action: an order with any dates."""
+        order_id = self._new_id("ORD")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO orders VALUES (?, ?, ?, ?, ?, 'DELIVERED', 'Sandbox order')",
-                (order_id, customer_id, now, now, paid_paise),
+                (order_id, customer_id, placed_at, delivered_at, paid_paise),
             )
             self.conn.execute(
                 "INSERT INTO payments VALUES (?, ?, ?, ?, ?, 'SANDBOX')",
-                (f"PAY-{order_id}", order_id, method, paid_paise, now),
+                (f"PAY-{order_id}", order_id, method, paid_paise, placed_at),
             )
         return order_id
 

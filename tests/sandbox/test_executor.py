@@ -135,6 +135,15 @@ def test_only_human_approved_invariants_count(sandbox):
     assert not run_scenario(sandbox, steps, only_invariants=["INV-R6"]).reproduced
 
 
+def test_reset_gives_a_fresh_company(sandbox):
+    steps = scenario(CUSTOMER, order("4000.00"), wait(3), refund("3000.00", "a"), refund("3000.00", "b"))
+    before = list(sandbox.conn.iterdump())
+    first = run_scenario(sandbox, steps)
+    sandbox.reset()
+    assert list(sandbox.conn.iterdump()) == before
+    assert run_scenario(sandbox, steps) == first  # same ids, same times, same verdict
+
+
 def test_runs_are_isolated_and_repeatable(world_files):
     before = hashlib.sha256(world_files.db.read_bytes()).hexdigest()
     steps = scenario(CUSTOMER, order("4000.00"), refund("3000.00", "a"), refund("3000.00", "b"))
