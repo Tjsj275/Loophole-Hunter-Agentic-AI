@@ -98,4 +98,4 @@ def _scenario(conn: sqlite3.Connection, case: dict, orders: dict[str, str]) -> S
         return orders.get(value, value)
 
     steps = [{key: real(value) for key, value in step.items()} for step in case["steps"]]
-    return Scenario(title=case["id"], steps=steps)
+    return Scenario(title=case["id"], target_invariant=case.get("invariant"), steps=steps)

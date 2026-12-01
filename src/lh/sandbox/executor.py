@@ -55,11 +55,17 @@ class _InvalidStep(Exception):
 
 
 def run_scenario(
-    sandbox: Sandbox, scenario: Scenario, only_invariants: Iterable[str] | None = None
+    sandbox: Sandbox,
+    scenario: Scenario,
+    only_invariants: Iterable[str] | None = None,
+    known: frozenset[Violation] | None = None,
 ) -> ScenarioResult:
-    """Play every step, then compare the oracle's findings before and after."""
+    """Play every step, then compare the oracle's findings before and after.
+
+    `known` saves time when many scenarios start from the same reset sandbox: the findings before.
+    """
     approved = None if only_invariants is None else list(only_invariants)
-    before = invariants.check(sandbox.conn, approved)
+    before = invariants.check(sandbox.conn, approved) if known is None else known
     player = _Player(sandbox)
     error = None
     for number, step in enumerate(scenario.steps, start=1):

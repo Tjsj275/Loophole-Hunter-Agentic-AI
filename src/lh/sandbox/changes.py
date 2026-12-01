@@ -7,6 +7,8 @@ must mean exactly what was intended; otherwise nothing is accepted.
 """
 
 import copy
+import hashlib
+import json
 import re
 import shutil
 from collections.abc import Iterable
@@ -60,6 +62,13 @@ class ModifyRule(_Change):
 
 Change = Annotated[SetConfig | AddRule | ModifyRule, Field(discriminator="op")]
 parse_changes = TypeAdapter(tuple[Change, ...]).validate_python
+
+
+def fingerprint(changes: Iterable[Change]) -> str:
+    """Identifies exactly these changes, in this order. An approval is valid for one fingerprint only."""
+    data = [change.model_dump(mode="json", by_alias=True) for change in changes]
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def apply_changes(config_dir: Path, changes: Iterable[Change], out_dir: Path) -> Path:

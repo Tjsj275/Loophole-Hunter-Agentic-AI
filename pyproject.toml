@@ -13,6 +13,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8.3",
+    "pytest-xdist>=3.6",
     "hypothesis>=6.115",
     "ruff>=0.7",
     "faker==40.63.0",
@@ -27,7 +28,7 @@ packages = ["src/lh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers -m 'not llm' --import-mode=importlib"
+addopts = "-q --strict-markers -m 'not llm' --import-mode=importlib -n 8 --dist worksteal"
 pythonpath = ["world/enterprise_repo", "tools"]
 markers = [
     "llm: tests that call a real LLM provider (skipped by default; run with -m llm)",

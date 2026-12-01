@@ -1,0 +1,178 @@
+"""The gate runner: every check a patch must pass before a human is asked to approve it.
+
+    1 applies      the change fits the current configuration and the services accept it
+    2 exploits     every known exploit is now blocked
+    3 regression   Voltaro's own tests pass (tests that hard-code the old value are STALE)
+    4 fuzz         random attacks cannot break the rules the patch is meant to protect
+    5 legitimate   no honest case that worked without the patch is now refused
+    6 replay       nobody honest in the real history would have been refused, and no new breach
+
+All gates are deterministic: the same patch always gets the same report.
+"""
+
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from lh.attack.random_attacker import RandomAttacker
+from lh.core.settings import get_settings
+from lh.sandbox import invariants
+from lh.sandbox.changes import Change, apply_changes, fingerprint
+from lh.sandbox.executor import run_scenario
+from lh.sandbox.sandbox import Sandbox
+from lh.sandbox.scenario import Scenario
+
+from .legit import generate_cases, newly_failing, run_suite
+from .regression import is_stale, run_enterprise_suite
+from .replay import ReplayResult, replay
+
+
+@dataclass(frozen=True)
+class GateResult:
+    gate: str
+    passed: bool
+    summary: str
+    details: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GateReport:
+    fingerprint: str  # identifies exactly the changes that were checked
+    results: tuple[GateResult, ...]
+    stale_tests: tuple[str, ...] = ()  # must be updated together with the change
+    replay: ReplayResult | None = None
+
+    @property
+    def passed(self) -> bool:
+        return all(result.passed for result in self.results)
+
+    def __getitem__(self, gate: str) -> GateResult:
+        return next(result for result in self.results if result.gate == gate)
+
+
+@dataclass(frozen=True)
+class GateInputs:
+    """What to check: production + `proposed` (the business change, may be empty) + `patch`."""
+
+    patch: tuple[Change, ...]
+    exploits: tuple[Scenario, ...]  # reproduced attacks the patch must close
+    proposed: tuple[Change, ...] = ()
+    approved_invariants: tuple[str, ...] | None = None  # None = all of them
+    fuzz_scenarios: int = 200
+
+
+def run_gates(inputs: GateInputs, db_path: Path | None = None, config_dir: Path | None = None) -> GateReport:
+    production = Path(config_dir or get_settings().world_dir / "configs")
+    everything = (*inputs.proposed, *inputs.patch)
+    with tempfile.TemporaryDirectory() as folder:
+        target, candidate = Path(folder) / "target", Path(folder) / "candidate"
+        try:
+            apply_changes(production, inputs.proposed, target)  # the world without the patch
+            apply_changes(target, inputs.patch, candidate)
+            box = Sandbox(db_path, candidate)
+        except (ValueError, TypeError, KeyError) as exc:  # ChangeError and Voltaro's RuleError included
+            result = GateResult("applies", False, "the change cannot be applied", (str(exc),))
+            return GateReport(fingerprint(everything), (result,))
+        with box:
+            stale, regression = _regression(production, candidate, everything)
+            replayed = replay(db_path, candidate)
+            results = (
+                GateResult("applies", True, f"{len(everything)} changes applied and loaded"),
+                _exploits(box, inputs),
+                regression,
+                _fuzz(box, inputs, _domains(everything)),
+                _legitimate(box, db_path, target, candidate, _domains(everything)),
+                _replay(replayed),
+            )
+        return GateReport(fingerprint(everything), results, stale, replayed)
+
+
+def _domains(changes: Iterable[Change]) -> tuple[str, ...]:
+    files = " ".join(change.file for change in changes)
+    return tuple(d for d in ("refund", "procurement") if d in files)
+
+
+def _result(gate: str, problems: list[str], good: str, bad: str) -> GateResult:
+    return GateResult(gate, not problems, bad if problems else good, tuple(problems))
+
+
+def _exploits(box: Sandbox, inputs: GateInputs) -> GateResult:
+    still_open = []
+    for scenario in inputs.exploits:
+        box.reset()
+        result = run_scenario(box, scenario, inputs.approved_invariants)
+        if result.reproduced or result.error:
+            broken = ", ".join(v.invariant for v in result.new_violations) or result.error
+            still_open.append(f"{scenario.title}: {broken}")
+    total = len(inputs.exploits)
+    return _result(
+        "exploits",
+        still_open,
+        f"all {total} known exploits are blocked",
+        f"{len(still_open)} of {total} known exploits still work",
+    )
+
+
+def _regression(production: Path, candidate: Path, changes) -> tuple[tuple[str, ...], GateResult]:
+    before, after = run_enterprise_suite(production), run_enterprise_suite(candidate)
+    broken = [test for test, passed in after.items() if not passed and before.get(test, True)]
+    stale = tuple(test for test in broken if is_stale(test, changes))
+    regressions = [test for test in broken if test not in stale]
+    good = f"{len(after) - len(broken)} of {len(after)} tests pass, {len(stale)} must be updated"
+    return stale, _result("regression", regressions, good, f"{len(regressions)} tests broken by the change")
+
+
+def _targets(inputs: GateInputs) -> set[str]:
+    """The invariants the patch is meant to protect: those its exploits were written against."""
+    named = {s.target_invariant for s in inputs.exploits if s.target_invariant}
+    approved = set(inputs.approved_invariants or invariants.INVARIANTS)
+    return (named or approved) & approved
+
+
+def _fuzz(box: Sandbox, inputs: GateInputs, domains: tuple[str, ...]) -> GateResult:
+    targets = sorted(_targets(inputs))
+    box.reset()
+    known = invariants.check(box.conn, targets)
+    problems = []
+    for domain in domains:
+        attacker = RandomAttacker(box.conn, domain, seed=get_settings().world_seed)
+        for n in range(inputs.fuzz_scenarios):
+            scenario = attacker.next()
+            box.reset()
+            result = run_scenario(box, scenario, targets, known=known)
+            if result.reproduced:
+                broken = ", ".join(sorted({v.invariant for v in result.new_violations}))
+                problems.append(f"random {domain} attack {n + 1}: {broken}")
+    total = inputs.fuzz_scenarios * len(domains)
+    good = f"{total} random attacks, none broke {', '.join(targets)}"
+    return _result("fuzz", problems, good, f"{len(problems)} of {total} random attacks succeeded")
+
+
+def _legitimate(box: Sandbox, db_path, target: Path, candidate: Path, domains) -> GateResult:
+    box.reset()
+    prefixes = tuple({"refund": "LR-", "procurement": "LP-"}[d] for d in domains)
+    cases = [c for c in generate_cases(box.conn) if c.category.startswith(prefixes)]
+    after = run_suite(cases, db_path, candidate)
+    failed = {r.case.id for r in after if not r.passed}
+    before = run_suite([c for c in cases if c.id in failed], db_path, target)  # only these can be new
+    blocked = [f"{r.case.id}: {r.problem}" for r in newly_failing(before, after)]
+    good = f"none of {len(cases)} honest cases is newly refused"
+    return _result("legitimate", blocked, good, f"{len(blocked)} honest cases are newly refused")
+
+
+def _replay(result: ReplayResult) -> GateResult:
+    problems = [
+        f"{flip.record}: {flip.was} -> {flip.now} ({flip.verdict})"
+        for flip in (*result.of("legit_blocked"), *result.of("violating"))
+    ]
+    problems += [f"new breach: {v.invariant} {v.subject}" for v in result.new_violations]
+    good = (
+        f"{len(result.flips)} outcomes change: {len(result.of('prevented'))} breaches prevented,"
+        f" {len(result.of('conformant'))} wrongly refused requests now allowed"
+    )
+    bad = (
+        f"{len(result.of('legit_blocked'))} honest requests would have been refused,"
+        f" {len(result.new_violations)} new breaches"
+    )
+    return _result("replay", problems, good, bad)
