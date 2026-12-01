@@ -1,0 +1,21 @@
+# Answer key for retrieval: questions in everyday words, and the passages that must be found.
+- {query: "How much money can a customer get back through the app on one order?", expected: [RP3§4.2]}
+- {query: "self-service refund limit", expected: [RP3§4.2, SM§7]}
+- {query: "SELF_SERVICE_REFUND_MAX", expected: [MN-0922§2, MN-1110§2, API-R§3]}
+- {query: "Which policy version covers an order bought in September?", expected: [RP3§1.3, RP2§1.2]}
+- {query: "Can the total given back be more than the price of the order?", expected: [RP3§4.3]}
+- {query: "How long after delivery can a refund be requested?", expected: [RP3§4.4]}
+- {query: "The customer disputed the payment with the bank, may we still refund?", expected: [RP3§4.5]}
+- {query: "What happens if the same request is sent twice after a timeout?", expected: [RP3§4.6, API-R§2.1]}
+- {query: "Who signs off a change to refund configuration?", expected: [CM1§2.1]}
+- {query: "Who must approve updating a test or an alert?", expected: [CM1§2.3]}
+- {query: "May software pay out refunds on its own?", expected: [CM1§4]}
+- {query: "rollback plan", expected: [CM1§5]}
+- {query: "When does a purchase need a second signature?", expected: [PP2§3.2]}
+- {query: "dividing a purchase into smaller orders to stay under the threshold", expected: [PP2§3.3, IR-0320§2]}
+- {query: "Can someone approve their own purchase order?", expected: [PP2§3.4, PSG§4]}
+- {query: "stand-in approver during leave", expected: [PP2§3.5]}
+- {query: "paying the same bill twice", expected: [PP2§5.1]}
+- {query: "Does a supplier agreement override the approval rules?", expected: [PP2§1.4]}
+- {query: "gateway outage in August and possible double payments", expected: [IR-0803§1]}
+- {query: "plans to lengthen the return period for the festival season", expected: [MN-1110§2]}
