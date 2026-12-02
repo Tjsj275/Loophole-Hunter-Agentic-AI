@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"  # Claude only
     llm_price_input: float = 0.0  # US dollars per million tokens, for models without a known price
     llm_price_output: float = 0.0
+    llm_requests_per_minute: int = 0  # free tiers allow about 30; 0 = no limit
+    llm_record: Path | None = None  # save every model answer to this file ...
+    llm_replay: Path | None = None  # ... or answer from such a file instead of calling a model
 
     # --- Synthetic world (values fixed by docs/WORLD_SPEC.md §1) ---
     world_seed: int = 20261120

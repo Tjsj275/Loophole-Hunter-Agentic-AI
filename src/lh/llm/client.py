@@ -7,10 +7,13 @@
 Every call is measured (tokens, cost, time) so the evaluation can report latency and cost.
 """
 
+import hashlib
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Literal, Protocol
 
 import httpx
@@ -116,6 +119,9 @@ class OpenAICompatLLM:
         )
         self.model, self.retries = settings.llm_model, settings.llm_max_retries
         self.prices = (settings.llm_price_input, settings.llm_price_output)
+        self.spacing = 60 / settings.llm_requests_per_minute if settings.llm_requests_per_minute else 0.0
+        self._next_slot = 0.0
+        self._lock = threading.Lock()
 
     def complete(self, system: str, messages: Sequence[Message]) -> Reply:
         body = {
@@ -127,6 +133,8 @@ class OpenAICompatLLM:
         }
         start = time.monotonic()
         for attempt in range(self.retries + 1):
+            self._wait_for_slot()
+            wait = min(2**attempt, 8)
             try:
                 response = self.http.post("/chat/completions", json=body)
             except httpx.TransportError as exc:
@@ -137,9 +145,10 @@ class OpenAICompatLLM:
                 problem = f"HTTP {response.status_code}: {response.text[:300]}"
                 if response.status_code != 429 and response.status_code < 500:
                     raise LLMError(problem)
+                wait = _retry_after(response, wait)
             if attempt == self.retries:
                 raise LLMUnavailable(problem)
-            time.sleep(min(2**attempt, 8))
+            time.sleep(wait)
         data = response.json()
         try:
             text = data["choices"][0]["message"]["content"] or ""
@@ -151,6 +160,24 @@ class OpenAICompatLLM:
         return Reply(
             text, data.get("model", self.model), tokens_in, tokens_out, time.monotonic() - start, cost
         )
+
+    def _wait_for_slot(self) -> None:
+        """Free tiers allow a number of requests per minute: space the calls out evenly."""
+        if not self.spacing:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next_slot)
+            self._next_slot = start + self.spacing
+        time.sleep(start - now)
+
+
+def _retry_after(response: httpx.Response, default: float) -> float:
+    """The provider says how long to wait after "too many requests"; believe it, up to a minute."""
+    try:
+        return min(float(response.headers.get("retry-after", default)), 60.0)
+    except ValueError:
+        return default
 
 
 class AnthropicLLM:
@@ -195,10 +222,50 @@ class AnthropicLLM:
         return Reply(text, response.model, usage.input_tokens, usage.output_tokens, seconds, cost)
 
 
+# --------------------------------------------------------------------------- record and replay
+
+
+def _key(system: str, messages: Sequence[Message]) -> str:
+    conversation = json.dumps([system, [asdict(m) for m in messages]], ensure_ascii=False)
+    return hashlib.sha256(conversation.encode("utf-8")).hexdigest()
+
+
+class RecordingLLM:
+    """Passes calls on to a real model and saves every answer, so a run can be replayed for free."""
+
+    def __init__(self, inner: LLM, path: Path):
+        self.inner, self.path = inner, Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def complete(self, system: str, messages: Sequence[Message]) -> Reply:
+        reply = self.inner.complete(system, messages)
+        with self.path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"key": _key(system, messages), "reply": asdict(reply)}) + "\n")
+        return reply
+
+
+class ReplayLLM:
+    """Answers from a recording; a question that was never recorded is an error, not a guess."""
+
+    def __init__(self, path: Path):
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        self.answers = {r["key"]: Reply(**r["reply"]) for r in map(json.loads, lines) if r}
+
+    def complete(self, system: str, messages: Sequence[Message]) -> Reply:
+        reply = self.answers.get(_key(system, messages))
+        if reply is None:
+            raise LLMError("this question is not in the recording")
+        return reply
+
+
 def make_llm(settings: Settings | None = None) -> LLM:
     settings = settings or get_settings()
+    if settings.llm_replay:
+        return ReplayLLM(settings.llm_replay)
     if settings.llm_provider == "openai_compat":
-        return OpenAICompatLLM(settings)
-    if settings.llm_provider == "anthropic":
-        return AnthropicLLM(settings)
-    return MockLLM(lambda system, messages: '{"note": "mock provider: configure LH_LLM_PROVIDER"}')
+        llm = OpenAICompatLLM(settings)
+    elif settings.llm_provider == "anthropic":
+        llm = AnthropicLLM(settings)
+    else:
+        return MockLLM(lambda system, messages: '{"note": "mock provider: configure LH_LLM_PROVIDER"}')
+    return RecordingLLM(llm, settings.llm_record) if settings.llm_record else llm

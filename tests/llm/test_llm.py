@@ -16,6 +16,8 @@ from lh.llm.client import (
     Meter,
     MockLLM,
     OpenAICompatLLM,
+    RecordingLLM,
+    ReplayLLM,
 )
 from lh.llm.structured import LLMOutputError, ask
 
@@ -93,6 +95,42 @@ def test_openai_compatible_retries_overload_then_gives_up(monkeypatch):
     with pytest.raises(LLMUnavailable):
         openai(transport).complete("s", [Message("user", "u")])
     assert len(calls) == 2
+
+
+def test_too_many_requests_waits_as_long_as_the_provider_says(monkeypatch):
+    waits = []
+    monkeypatch.setattr("lh.llm.client.time.sleep", waits.append)
+    transport = httpx.MockTransport(
+        lambda request: (
+            httpx.Response(429, headers={"retry-after": "7"}, json={})
+            if not waits
+            else httpx.Response(OK[0], json=OK[1])
+        )
+    )
+    assert openai(transport).complete("s", [Message("user", "u")]).text == "hi"
+    assert 7.0 in waits
+
+
+def test_calls_are_spaced_out_for_free_tiers(monkeypatch):
+    clock, waits = [100.0], []
+    monkeypatch.setattr("lh.llm.client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("lh.llm.client.time.sleep", waits.append)
+    transport, _ = server(OK)
+    llm = openai(transport, llm_requests_per_minute=30)
+    for _ in range(3):
+        llm.complete("s", [Message("user", "u")])
+    assert waits == [0.0, 2.0, 4.0]  # 30 a minute = one every 2 seconds
+
+
+def test_a_run_can_be_recorded_and_replayed(tmp_path):
+    path = tmp_path / "run.jsonl"
+    recorder = RecordingLLM(MockLLM(["first", "second"]), path)
+    asked = [[Message("user", "a")], [Message("user", "b")]]
+    originals = [recorder.complete("s", m) for m in asked]
+    replay = ReplayLLM(path)
+    assert [replay.complete("s", m) for m in asked] == originals
+    with pytest.raises(LLMError, match="not in the recording"):
+        replay.complete("s", [Message("user", "never asked")])
 
 
 def test_openai_compatible_does_not_retry_a_bad_request():
