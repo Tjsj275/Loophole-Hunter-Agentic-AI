@@ -1,0 +1,146 @@
+"""The model adapter: every provider measured, invalid answers repaired, failures named."""
+
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from lh.core.settings import Settings
+from lh.llm.client import (
+    AnthropicLLM,
+    LLMError,
+    LLMRefusal,
+    LLMUnavailable,
+    Message,
+    Meter,
+    MockLLM,
+    OpenAICompatLLM,
+)
+from lh.llm.structured import LLMOutputError, ask
+
+
+class Verdict(BaseModel):
+    verdict: str
+    confidence: float
+
+
+def test_a_good_answer_is_validated_even_inside_fences():
+    llm = MockLLM(['Sure! ```json\n{"verdict": "CONFIRMED", "confidence": 0.9}\n```'])
+    assert ask(llm, "system", "question", Verdict) == Verdict(verdict="CONFIRMED", confidence=0.9)
+
+
+def test_the_model_is_shown_its_mistake_and_repairs_it():
+    llm = MockLLM(['{"verdict": "CONFIRMED"}', '{"verdict": "CONFIRMED", "confidence": 0.8}'])
+    meter = Meter()
+    assert ask(llm, "s", "q", Verdict, meter).confidence == 0.8
+    repair_request = llm.seen[1][1][-1].content
+    assert "confidence" in repair_request and "Field required" in repair_request
+    assert meter.calls == 2
+
+
+def test_repairs_are_limited():  # failure profile F4
+    llm = MockLLM(["not json"] * 3)
+    with pytest.raises(LLMOutputError) as caught:
+        ask(llm, "s", "q", Verdict, repairs=2)
+    assert len(caught.value.attempts) == 3 and not llm.script  # exactly three calls, then stop
+
+
+def test_the_schema_is_part_of_the_instructions():
+    llm = MockLLM(['{"verdict": "x", "confidence": 1}'])
+    ask(llm, "Be careful.", "q", Verdict)
+    system = llm.seen[0][0]
+    assert system.startswith("Be careful.") and '"confidence"' in system
+
+
+# --- OpenAI-compatible servers (no network: a fake transport answers) -------------------------
+
+
+def server(*responses):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        status, body = responses[min(len(calls), len(responses)) - 1]
+        return httpx.Response(status, json=body)
+
+    return httpx.MockTransport(handle), calls
+
+
+def openai(transport, **extra):
+    settings = Settings(llm_provider="openai_compat", llm_model="local", llm_base_url="http://x/v1",
+                        llm_max_retries=1, llm_price_input=1.0, llm_price_output=2.0, **extra)  # fmt: skip
+    return OpenAICompatLLM(settings, transport)
+
+
+OK = (200, {"model": "local", "choices": [{"message": {"content": "hi"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 500}})  # fmt: skip
+
+
+def test_openai_compatible_answer_and_cost():
+    transport, calls = server(OK)
+    reply = openai(transport, llm_api_key="secret").complete("sys", [Message("user", "hello")])
+    assert (reply.text, reply.input_tokens, reply.output_tokens, reply.cost_usd) == ("hi", 1000, 500, 0.002)
+    sent = calls[0]
+    assert sent.headers["authorization"] == "Bearer secret" and b'"role":"system"' in sent.content
+
+
+def test_openai_compatible_retries_overload_then_gives_up(monkeypatch):
+    monkeypatch.setattr("lh.llm.client.time.sleep", lambda _: None)
+    transport, calls = server((503, {}), OK)
+    assert openai(transport).complete("s", [Message("user", "u")]).text == "hi" and len(calls) == 2
+    transport, calls = server((429, {}))
+    with pytest.raises(LLMUnavailable):
+        openai(transport).complete("s", [Message("user", "u")])
+    assert len(calls) == 2
+
+
+def test_openai_compatible_does_not_retry_a_bad_request():
+    transport, calls = server((400, {"error": "bad"}))
+    with pytest.raises(LLMError, match="HTTP 400") as caught:
+        openai(transport).complete("s", [Message("user", "u")])
+    assert not isinstance(caught.value, LLMUnavailable) and len(calls) == 1
+
+
+# --- Claude (a fake SDK client stands in for the network) --------------------------------------
+
+
+class FakeClaude:
+    def __init__(self, stop_reason="end_turn"):
+        self.requests = []
+        self.stop_reason = stop_reason
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self.create))
+
+    def create(self, **request):
+        self.requests.append(request)
+        return SimpleNamespace(
+            stop_reason=self.stop_reason,
+            stop_details=SimpleNamespace(category="cyber"),
+            model=request["model"],
+            content=[SimpleNamespace(type="thinking"), SimpleNamespace(type="text", text="answer")],
+            usage=SimpleNamespace(input_tokens=2_000_000, output_tokens=100_000),
+        )
+
+
+def claude(fake, model="claude-opus-5-5"):
+    return AnthropicLLM(Settings(llm_provider="anthropic", llm_model=model, llm_api_key="k"), client=fake)
+
+
+def test_claude_request_answer_and_cost():
+    fake = FakeClaude()
+    reply = claude(fake).complete("sys", [Message("user", "hello")])
+    assert reply.text == "answer" and reply.cost_usd == pytest.approx(2 * 4.0 + 0.1 * 20.0)
+    request = fake.requests[0]
+    assert request["system"] == "sys" and request["output_config"] == {"effort": "high"}
+    assert request["fallbacks"] == "default" and request["betas"] == ["server-side-fallback-2026-07-01"]
+
+
+def test_claude_refusal_is_named():
+    with pytest.raises(LLMRefusal, match="cyber"):
+        claude(FakeClaude("refusal")).complete("s", [Message("user", "u")])
+
+
+def test_models_without_server_fallback_do_not_ask_for_it():
+    fake = FakeClaude()
+    claude(fake, "claude-haiku-5-5").complete("s", [Message("user", "u")])
+    assert "fallbacks" not in fake.requests[0]

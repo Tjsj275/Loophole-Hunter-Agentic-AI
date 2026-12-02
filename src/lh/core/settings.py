@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr | None = None
     llm_timeout_s: float = 60.0
     llm_max_retries: int = 3
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"  # Claude only
+    llm_price_input: float = 0.0  # US dollars per million tokens, for models without a known price
+    llm_price_output: float = 0.0
 
     # --- Synthetic world (values fixed by docs/WORLD_SPEC.md §1) ---
     world_seed: int = 20261120
