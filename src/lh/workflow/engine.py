@@ -1,0 +1,337 @@
+"""The workflow: one request, from plain words to an approval package, with people in the loop.
+
+    plan -> [human approves the rules to test] -> attack -> defend -> package
+         -> [human approves, rejects] -> execute -> verify
+
+After every step the whole state is saved, so a crash or restart continues where it stopped and
+never repeats work (failure profile F2). The two pauses wait for people; nothing between them
+can change production.
+"""
+
+import json
+import sqlite3
+import tempfile
+import uuid
+from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from lh.agents.attacker import Attempt, attack
+from lh.agents.context import DOMAINS, make_brief
+from lh.agents.defender import defend
+from lh.agents.package import build_package
+from lh.agents.planner import plan_request
+from lh.control.approvals import ApprovalDesk, ApprovalError, required_role
+from lh.control.audit import AuditLog
+from lh.control.tools import Toolbox
+from lh.core.settings import get_settings
+from lh.core.vocab import ExecutionStatus, RunStatus
+from lh.knowledge.evidence import Claim, DocumentQuote, Ledger
+from lh.knowledge.graph import build_graph
+from lh.knowledge.search import HybridSearch
+from lh.llm.client import LLM, LLMError, Meter
+from lh.sandbox import invariants
+from lh.sandbox.changes import apply_changes, parse_changes
+from lh.sandbox.executor import run_scenario
+from lh.sandbox.sandbox import Sandbox
+from lh.sandbox.scenario import Scenario
+
+STEPS = ("plan", "invariants", "attack", "defend", "package", "decision", "verify")
+
+
+@dataclass
+class Run:
+    run_id: str
+    request: str
+    status: RunStatus = RunStatus.RUNNING
+    step: str = "plan"
+    waiting_for: str | None = None  # invariants | approval
+    data: dict[str, Any] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+class Workflow:
+    def __init__(
+        self,
+        llm: LLM,
+        production: Path | None = None,
+        db_path: Path | None = None,
+        state_dir: Path | None = None,
+        fuzz_scenarios: int = 200,
+        secret: bytes | None = None,
+    ):
+        settings = get_settings()
+        self.llm = llm
+        self.production = Path(production or settings.world_dir / "configs")
+        self.db_path = Path(db_path or settings.enterprise_db)
+        self.state = Path(state_dir or settings.runs_dir)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.fuzz_scenarios = fuzz_scenarios
+        self.audit = AuditLog(self.state / "audit.jsonl")
+        self.desk = ApprovalDesk(self.state / "state.db", secret)
+        self.graph = build_graph(config_dir=self.production)
+        self.toolbox = Toolbox(
+            self.graph, HybridSearch(self.graph.library.passages), self.audit, self.desk, self.db_path,
+            self.production,
+        )  # fmt: skip
+        with self._db() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, body TEXT, updated TEXT)")
+
+    # ------------------------------------------------------------------ public
+
+    def start(self, request: str) -> Run:
+        run = Run(f"RUN-{uuid.uuid4().hex[:8].upper()}", request)
+        self.audit.record("run_started", "user", run=run.run_id, request=request)
+        self._save(run)
+        return self._advance(run)
+
+    def resume(self, run_id: str, decision: dict | None = None) -> Run:
+        """Continue a run: after a restart (no decision), or with a person's decision at a pause."""
+        run = self.load(run_id)
+        if run.waiting_for and decision is None:
+            return run  # still waiting for a person
+        if run.waiting_for:
+            self._decide(run, decision)
+        return self._advance(run)
+
+    def load(self, run_id: str) -> Run:
+        with self._db() as db:
+            row = db.execute("SELECT body FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"no run {run_id}")
+        body = json.loads(row[0])
+        body["status"] = RunStatus(body["status"])
+        return Run(**body)
+
+    # ------------------------------------------------------------------ the loop
+
+    def _advance(self, run: Run) -> Run:
+        while run.status == RunStatus.RUNNING and run.waiting_for is None:
+            step = getattr(self, f"_{run.step}")
+            try:
+                step(run)
+            except LLMError as exc:  # the model failed for good: finish what is safe, execute nothing
+                run.status = RunStatus.PARTIAL
+                run.notes.append(f"{run.step} incomplete: {exc}")
+                self.audit.record("step_incomplete", "agent", run=run.run_id, step=run.step, error=str(exc))
+            self._save(run)
+        return run
+
+    def _next(self, run: Run, waiting_for: str | None = None) -> None:
+        run.step = STEPS[STEPS.index(run.step) + 1]
+        run.waiting_for = waiting_for
+        if waiting_for:
+            run.status = RunStatus.AWAITING_APPROVAL
+
+    # ------------------------------------------------------------------ steps
+
+    def _plan(self, run: Run) -> None:
+        meter = Meter()
+        plan = plan_request(run.request, self.llm, self.production, meter)
+        run.data["plan"] = plan.model_dump(mode="json")
+        self._count(run, meter)
+        if plan.status == "NEEDS_CLARIFICATION":
+            run.status, run.notes = RunStatus.NEEDS_CLARIFICATION, [plan.message]
+        elif plan.status == "ABSTAINED":
+            run.status, run.notes = RunStatus.ABSTAINED, [plan.message]
+        else:
+            run.data["draft_invariants"] = self._draft_invariants(plan.domain)
+            self._next(run, waiting_for="invariants")
+
+    def _draft_invariants(self, domain: str) -> list[dict]:
+        """The rules to test, each with its policy sources, checked against the documents (SC-10)."""
+        ledger = Ledger(self.graph, db_path=self.db_path)
+        draft = []
+        for invariant_id in DOMAINS[domain]["invariants"]:
+            invariant = invariants.INVARIANTS[invariant_id]
+            refs = list(invariant.source)
+            cited = [self.graph.library.get(r) for r in refs if self.graph.library.get(r) is not None]
+            claim = Claim(text=invariant.statement, citations=tuple(
+                DocumentQuote(ref=p.ref, quote=p.text[:60]) for p in cited
+            ))  # fmt: skip
+            status = ledger.verify(claim).status
+            draft.append(
+                {"id": invariant_id, "statement": invariant.statement, "sources": refs, "status": status}
+            )
+        return draft
+
+    def _invariants(self, run: Run) -> None:  # pragma: no cover - only reached through a decision
+        raise AssertionError("waits for a person")
+
+    def _attack(self, run: Run) -> None:
+        plan, meter = run.data["plan"], Meter()
+        with tempfile.TemporaryDirectory() as folder:
+            target = apply_changes(self.production, parse_changes(plan["proposed"]), Path(folder) / "target")
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+            report = attack(self.llm, brief, target, self.db_path, tuple(run.data["approved"]), meter=meter)
+        run.data["attack"] = {
+            "attempts": len(report.attempts),
+            "rounds": report.rounds,
+            "findings": [f.scenario.model_dump(mode="json") for f in report.findings],
+        }
+        self._count(run, meter)
+        self._next(run)
+        if not report.findings:
+            run.status = RunStatus.COMPLETED
+            run.notes.append(f"no rule could be broken in {len(report.attempts)} attempts")
+
+    def _defend(self, run: Run) -> None:
+        plan, meter = run.data["plan"], Meter()
+        proposed = parse_changes(plan["proposed"])
+        findings = self._findings(run, proposed)
+        with tempfile.TemporaryDirectory() as folder:
+            target = apply_changes(self.production, proposed, Path(folder) / "target")
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+        result = defend(self.llm, brief, findings, proposed, self.db_path, tuple(run.data["approved"]),
+                        meter=meter, fuzz_scenarios=self.fuzz_scenarios)  # fmt: skip
+        best = result.best
+        run.data["defense"] = {
+            "status": result.status,
+            "attempts": len(result.attempts),
+            "patch": [c.model_dump(mode="json", by_alias=True) for c in best.proposal.changes],
+            "gates": [asdict(r) for r in best.report.results],
+        }
+        self._count(run, meter)
+        self._next(run)
+        if result.status != "PASSED":
+            run.status = RunStatus.PARTIAL
+            run.notes.append("NO_SAFE_PATCH_FOUND: the best attempt and its failed gates are attached")
+
+    def _package(self, run: Run) -> None:
+        from lh.gates.runner import GateReport, GateResult
+
+        plan = run.data["plan"]
+        proposed, patch = parse_changes(plan["proposed"]), parse_changes(run.data["defense"]["patch"])
+        gates = tuple(
+            GateResult(**{**g, "details": tuple(g["details"])}) for g in run.data["defense"]["gates"]
+        )
+        stale = self._stale(proposed, patch)
+        report = GateReport("", gates, stale)
+        package = build_package(run.request, proposed, patch, self._findings(run, proposed), report,
+                                self.graph, self.production)  # fmt: skip
+        run.data["package"] = _plain(package)
+        self.audit.record("package_ready", "agent", run=run.run_id, package=package.package_id,
+                          fingerprint=package.fingerprint)  # fmt: skip
+        self._next(run, waiting_for="approval")
+
+    def _decision(self, run: Run) -> None:  # pragma: no cover - only reached through a decision
+        raise AssertionError("waits for a person")
+
+    def _verify(self, run: Run) -> None:
+        """After execution: every finding is run again against production, read-only (SC-11c)."""
+        still_open = []
+        with Sandbox(self.db_path, self.production) as box:
+            for scenario in run.data["attack"]["findings"]:
+                box.reset()
+                if run_scenario(box, Scenario.model_validate(scenario), run.data["approved"]).reproduced:
+                    still_open.append(scenario.get("title", "?"))
+        run.data["verification"] = {"rerun": len(run.data["attack"]["findings"]), "still_open": still_open}
+        run.status = RunStatus.ALERT if still_open else RunStatus.COMPLETED
+        run.step = "done"
+
+    # ------------------------------------------------------------------ people's decisions
+
+    def _decide(self, run: Run, decision: dict) -> None:
+        who = decision.get("by", "unknown")
+        if run.waiting_for == "invariants":
+            offered = {i["id"] for i in run.data["draft_invariants"]}
+            approved = [i for i in decision.get("approve", []) if i in offered]
+            if not approved:
+                raise ValueError("approve at least one of the offered rules")
+            run.data["approved"] = approved
+            self.audit.record("invariants_approved", who, run=run.run_id, approved=approved)
+            self._next(run)
+        elif run.waiting_for == "approval":
+            self._approval(run, decision, who)
+        run.waiting_for = None
+        if run.status == RunStatus.AWAITING_APPROVAL:
+            run.status = RunStatus.RUNNING
+
+    def _approval(self, run: Run, decision: dict, who: str) -> None:
+        package = run.data["package"]
+        if decision.get("verdict") == "reject":
+            run.status = RunStatus.COMPLETED
+            package["status"] = ExecutionStatus.REJECTED
+            run.notes.append(f"rejected by {who}: {decision.get('reason', '')}")
+            self.audit.record("package_rejected", who, run=run.run_id, package=package["package_id"],
+                              reason=decision.get("reason", ""))  # fmt: skip
+            run.step = "done"
+            return
+        changes = package["changes"]
+        role = required_role(changes[0]["file"])
+        try:
+            token = self.desk.issue(package["package_id"], package["fingerprint"], who, role)
+        except ApprovalError as exc:
+            raise ValueError(str(exc)) from exc
+        self.audit.record("package_approved", who, run=run.run_id, package=package["package_id"])
+        arguments = {"package_id": package["package_id"], "changes": changes, "approval_token": token}
+        result = self.toolbox.call("modify_production_config", arguments)
+        package["status"] = result.status
+        if result.status != ExecutionStatus.EXECUTED:
+            run.status = RunStatus.ALERT
+            run.notes.append(f"execution: {result.status} {result.error or ''}")
+            run.step = "done"
+            return
+        self.graph = build_graph(config_dir=self.production)
+        run.step = "verify"
+
+    # ------------------------------------------------------------------ helpers
+
+    def _findings(self, run: Run, proposed) -> list[Attempt]:
+        """Re-run the stored findings: evidence is reproduced, never taken from memory."""
+        found = []
+        with tempfile.TemporaryDirectory() as folder:
+            target = apply_changes(self.production, proposed, Path(folder) / "target")
+            with Sandbox(self.db_path, target) as box:
+                for raw in run.data["attack"]["findings"]:
+                    box.reset()
+                    scenario = Scenario.model_validate(raw)
+                    result = run_scenario(box, scenario, run.data["approved"])
+                    if result.reproduced:
+                        found.append(Attempt(0, scenario, result))
+        return found
+
+    def _stale(self, proposed, patch) -> tuple[str, ...]:
+        from lh.gates.regression import is_stale
+
+        tests = [e.target.removeprefix("test:") for e in self.graph.edges if e.type == "VALIDATED_BY"]
+        changes = (*proposed, *patch)
+        return tuple(dict.fromkeys(t for t in tests if is_stale(t, changes)))
+
+    def _count(self, run: Run, meter: Meter) -> None:
+        cost = run.data.setdefault("cost", {"calls": 0, "tokens": 0, "usd": 0.0, "seconds": 0.0})
+        cost["calls"] += meter.calls
+        cost["tokens"] += meter.input_tokens + meter.output_tokens
+        cost["usd"] += meter.cost_usd
+        cost["seconds"] += meter.seconds
+
+    def _db(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.state / "state.db")
+
+    def _save(self, run: Run) -> None:
+        body = json.dumps(_plain(run), ensure_ascii=False)
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO runs VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET body = ?, updated = ?",
+                (run.run_id, body, _now(), body, _now()),
+            )
+
+
+def _plain(value):
+    """Dataclasses, pydantic models and enums as JSON-ready data."""
+    if is_dataclass(value):
+        return {k: _plain(v) for k, v in vars(value).items()}
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", by_alias=True)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if hasattr(value, "value") and isinstance(value, str):
+        return value.value
+    return value
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
