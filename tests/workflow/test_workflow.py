@@ -29,8 +29,9 @@ def exploits(world_files):
 class Brain:
     """A scripted model that answers each agent's questions; counts how often each agent asked."""
 
-    def __init__(self, plan, attacks=(), patches=()):
+    def __init__(self, plan, attacks=(), patches=(), their_fix=()):
         self.plan, self.attacks, self.patches = plan, list(attacks), list(patches)
+        self.their_fix = list(their_fix)
         self.asked = {"planner": 0, "attacker": 0, "defender": 0}
         self.llm = MockLLM(self.answer)
 
@@ -41,6 +42,9 @@ class Brain:
         if system.startswith("You are a red-team"):
             self.asked["attacker"] += 1
             return json.dumps({"scenarios": [s.model_dump(mode="json") for s in self.attacks], "done": True})
+        if system.startswith("You turn a fix"):
+            changes = [c.model_dump(mode="json", by_alias=True) for c in self.their_fix]
+            return json.dumps({"rationale": "as proposed", "changes": changes})
         self.asked["defender"] += 1
         changes = self.patches.pop(0) if self.patches else REFERENCE
         if changes == "garbage":
@@ -188,6 +192,7 @@ def test_nothing_found_is_a_result(make, exploits):
         (LIMIT_PLAN | {"change_key": "REFUND_CAP"}, RunStatus.NEEDS_CLARIFICATION, "could not find"),
         (LIMIT_PLAN | {"change_value": 5000}, RunStatus.NEEDS_CLARIFICATION, "exact new value"),
         (LIMIT_PLAN | {"change_value": "ten thousand"}, RunStatus.NEEDS_CLARIFICATION, "exact new value"),
+        ({"intent": "confirm_report", "domain": "refund"}, RunStatus.NEEDS_CLARIFICATION, "What exactly"),
     ],
 )
 def test_unclear_requests_get_a_question_and_no_sandbox_runs(make, plan, status, message):  # SC-13
@@ -196,3 +201,62 @@ def test_unclear_requests_get_a_question_and_no_sandbox_runs(make, plan, status,
     run = build(brain).start("Make refunds safer.")
     assert run.status == status and message in run.notes[0]
     assert brain.asked == {"planner": 1, "attacker": 0, "defender": 0}
+
+
+# --- the other kinds of request --------------------------------------------------------------
+
+
+def start_and_sign_off(flow, request):
+    return flow.resume(flow.start(request).run_id, {"by": "EMP-1", "approve": REFUND_RULES})
+
+
+def test_exposure_scan(make):  # SC-07
+    kinds = ["over_refund", "limit_split", "duplicate"]
+    plan = {"intent": "exposure", "domain": "refund", "period_start": "2026-05-20",
+            "period_end": "2026-11-20", "categories": kinds}  # fmt: skip
+    brain = Brain(plan)
+    run = make[0](brain).start("Check the last 6 months: has anyone exploited split or duplicate refunds?")
+    report = run.data["exposure"]
+    assert run.status == RunStatus.COMPLETED and report["total_loss_paise"] == 1_519_000
+    assert [(c["name"], len(c["orders"]), c["amount_paise"]) for c in report["categories"]] == [
+        ("over_refund", 5, 1_000_000), ("limit_split", 6, 1_700_000), ("duplicate", 4, 519_000)]  # fmt: skip
+    assert report["repeat_customer"] == "CUST-118" and len(report["repeat_orders"]) == 6
+    assert "BLOCKED" in run.notes[-1] and brain.asked == {"planner": 1, "attacker": 0, "defender": 0}
+
+
+def test_exposure_defaults_to_the_last_six_months_and_every_kind(make):
+    run = make[0](Brain({"intent": "exposure", "domain": "refund"})).start("What has abuse cost us?")
+    assert run.data["plan"]["period"] == ["2026-05-20", "2026-11-20"]
+    assert len(run.data["exposure"]["categories"]) == 5
+
+
+def test_a_reported_loophole_is_confirmed_and_fixed(make, exploits):  # SC-03
+    plan = {"intent": "confirm_report", "domain": "refund", "focus": "several refunds on the same order"}
+    brain = Brain(plan, [exploits["XL-1"], exploits["XL-2"]])
+    run = start_and_sign_off(make[0](brain), "Is splitting refunds real?")
+    assert run.data["verdict"] == "CONFIRMED" and run.waiting_for == "approval"
+    assert "several refunds on the same order" in brain.llm.seen[1][1][0].content
+
+
+def test_a_false_report_is_not_reproduced_and_nothing_is_proposed(make, exploits):  # SC-03b
+    steps = exploits["XL-1"].steps
+    elsewhere = steps[2].model_copy(update={"destination": "other_account"})
+    attempt = exploits["XL-1"].model_copy(
+        update={"title": "pay to another account", "steps": (*steps[:2], elsewhere)}
+    )
+    plan = {"intent": "confirm_report", "domain": "refund", "focus": "refunds paid into a different account"}
+    brain = Brain(plan, [attempt])
+    run = start_and_sign_off(make[0](brain), "Can refunds go to another account?")
+    assert run.data["verdict"] == "NOT_REPRODUCED" and run.status == RunStatus.COMPLETED
+    assert "pay to another account" in run.notes[-1] and brain.asked["defender"] == 0
+
+
+def test_a_proposed_fix_is_tested_as_proposed(make, exploits):  # SC-04
+    plan = {"intent": "evaluate_fix", "domain": "refund", "focus": "allow only one refund per order, ever"}
+    attacks = [exploits[x] for x in ("XL-1", "XL-2b", "XL-3", "XL-4", "XL-6a")]
+    brain = Brain(plan, attacks, their_fix=PATCHES["BP-1"])
+    run = start_and_sign_off(make[0](brain), "Finance wants one refund per order.")
+    evaluation = run.data["evaluation"]
+    assert not evaluation["passed"] and set(evaluation["still_open"]) == {"XL-4", "XL-6a"}
+    assert evaluation["honest_refused"] >= 80  # whom it would affect
+    assert run.waiting_for == "approval" and run.data["defense"]["status"] == "PASSED"  # the better fix

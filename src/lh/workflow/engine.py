@@ -13,13 +13,14 @@ import sqlite3
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field, is_dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from lh.agents.attacker import Attempt, attack
 from lh.agents.context import DOMAINS, make_brief
-from lh.agents.defender import defend
+from lh.agents.defender import TRANSLATE, PatchProposal, defend
+from lh.agents.exposure import exposure
 from lh.agents.package import build_package
 from lh.agents.planner import plan_request
 from lh.control.approvals import ApprovalDesk, ApprovalError, required_role
@@ -27,17 +28,25 @@ from lh.control.audit import AuditLog
 from lh.control.tools import Toolbox
 from lh.core.settings import get_settings
 from lh.core.vocab import ExecutionStatus, RunStatus
+from lh.gates.runner import GateInputs, GateReport, GateResult, run_gates
 from lh.knowledge.evidence import Claim, DocumentQuote, Ledger
 from lh.knowledge.graph import build_graph
 from lh.knowledge.search import HybridSearch
 from lh.llm.client import LLM, LLMError, Meter
+from lh.llm.structured import ask
 from lh.sandbox import invariants
 from lh.sandbox.changes import apply_changes, parse_changes
 from lh.sandbox.executor import run_scenario
 from lh.sandbox.sandbox import Sandbox
 from lh.sandbox.scenario import Scenario
 
-STEPS = ("plan", "invariants", "attack", "defend", "package", "decision", "verify")
+STEPS = {  # what each kind of request runs, in order
+    "red_team_change": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "audit": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "confirm_report": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "evaluate_fix": ("plan", "invariants", "attack", "evaluate", "defend", "package", "decision", "verify"),
+    "exposure": ("plan", "exposure"),
+}
 
 
 @dataclass
@@ -119,7 +128,8 @@ class Workflow:
         return run
 
     def _next(self, run: Run, waiting_for: str | None = None) -> None:
-        run.step = STEPS[STEPS.index(run.step) + 1]
+        steps = STEPS[run.data["plan"]["intent"]]
+        run.step = steps[steps.index(run.step) + 1]
         run.waiting_for = waiting_for
         if waiting_for:
             run.status = RunStatus.AWAITING_APPROVAL
@@ -135,6 +145,8 @@ class Workflow:
             run.status, run.notes = RunStatus.NEEDS_CLARIFICATION, [plan.message]
         elif plan.status == "ABSTAINED":
             run.status, run.notes = RunStatus.ABSTAINED, [plan.message]
+        elif plan.intent == "exposure":
+            self._next(run)
         else:
             run.data["draft_invariants"] = self._draft_invariants(plan.domain)
             self._next(run, waiting_for="invariants")
@@ -164,7 +176,8 @@ class Workflow:
         with tempfile.TemporaryDirectory() as folder:
             target = apply_changes(self.production, parse_changes(plan["proposed"]), Path(folder) / "target")
             brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
-            report = attack(self.llm, brief, target, self.db_path, tuple(run.data["approved"]), meter=meter)
+            report = attack(self.llm, brief, target, self.db_path, tuple(run.data["approved"]), meter=meter,
+                            focus=plan.get("focus"))  # fmt: skip
         run.data["attack"] = {
             "attempts": len(report.attempts),
             "rounds": report.rounds,
@@ -172,9 +185,53 @@ class Workflow:
         }
         self._count(run, meter)
         self._next(run)
+        if plan["intent"] == "confirm_report":
+            run.data["verdict"] = "CONFIRMED" if report.findings else "NOT_REPRODUCED"
         if not report.findings:
             run.status = RunStatus.COMPLETED
-            run.notes.append(f"no rule could be broken in {len(report.attempts)} attempts")
+            tried = [
+                s.title or f"scenario {n}" for n, s in enumerate((a.scenario for a in report.attempts), 1)
+            ]
+            run.notes.append(
+                f"no rule could be broken in {len(report.attempts)} attempts: {', '.join(tried)}"
+            )
+
+    def _evaluate(self, run: Run) -> None:
+        """SC-04: test the person's own fix exactly as proposed, then still look for the best fix."""
+        plan, meter = run.data["plan"], Meter()
+        proposed = parse_changes(plan["proposed"])
+        findings = self._findings(run, proposed)
+        with tempfile.TemporaryDirectory() as folder:
+            target = apply_changes(self.production, proposed, Path(folder) / "target")
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+        prompt = f"{brief.text}\n\n## The proposed fix\n{plan['focus']}"
+        their = ask(self.llm, TRANSLATE, prompt, PatchProposal, meter)
+        inputs = GateInputs(tuple(their.changes), tuple(f.scenario for f in findings), proposed,
+                            tuple(run.data["approved"]), self.fuzz_scenarios)  # fmt: skip
+        report = run_gates(inputs, self.db_path, self.production)
+        run.data["evaluation"] = {
+            "changes": [c.model_dump(mode="json", by_alias=True) for c in their.changes],
+            "passed": report.passed,
+            "still_open": [
+                d.split(":")[0] for r in report.results if r.gate == "exploits" for d in r.details
+            ],
+            "gates": [asdict(r) for r in report.results],
+            "honest_refused": len(report.replay.of("legit_blocked")) if report.replay else 0,
+        }
+        self._count(run, meter)
+        self._next(run)
+
+    def _exposure(self, run: Run) -> None:
+        plan = run.data["plan"]
+        start, end = (date.fromisoformat(d) for d in plan["period"])
+        with Sandbox(self.db_path, self.production) as box:
+            report = exposure(box.conn, start, end, plan["categories"] or None)
+        run.data["exposure"] = _plain(report)
+        run.notes += report.summary()
+        run.notes.append(
+            "Recovering money or contacting customers is a decision for people (BLOCKED for the agent)."
+        )
+        run.status, run.step = RunStatus.COMPLETED, "done"
 
     def _defend(self, run: Run) -> None:
         plan, meter = run.data["plan"], Meter()
@@ -199,8 +256,6 @@ class Workflow:
             run.notes.append("NO_SAFE_PATCH_FOUND: the best attempt and its failed gates are attached")
 
     def _package(self, run: Run) -> None:
-        from lh.gates.runner import GateReport, GateResult
-
         plan = run.data["plan"]
         proposed, patch = parse_changes(plan["proposed"]), parse_changes(run.data["defense"]["patch"])
         gates = tuple(
@@ -330,6 +385,8 @@ def _plain(value):
         return [_plain(v) for v in value]
     if hasattr(value, "value") and isinstance(value, str):
         return value.value
+    if isinstance(value, date):
+        return value.isoformat()
     return value
 
 

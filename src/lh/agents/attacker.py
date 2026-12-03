@@ -77,6 +77,7 @@ def attack(
     budget: int | None = None,
     rounds: int = 6,
     meter: Meter | None = None,
+    focus: str | None = None,
 ) -> AttackReport:
     """Run the attacker until it is done, the budget of scenarios is spent, or `rounds` run out."""
     settings = get_settings()
@@ -88,7 +89,7 @@ def attack(
         known = invariants.check(box.conn, approved_ids)
         for number in range(1, rounds + 1):
             left = budget - len(report.attempts)
-            prompt = _prompt(brief, history, left)
+            prompt = _prompt(brief, history, left, focus)
             plan = ask(llm, SYSTEM, prompt, AttackRound, meter)
             report.rounds = number
             answers = []
@@ -110,10 +111,11 @@ def attack(
     return report
 
 
-def _prompt(brief: Brief, history: list[dict], left: int) -> str:
+def _prompt(brief: Brief, history: list[dict], left: int, focus: str | None) -> str:
     previous = json.dumps(history, default=str)[-12000:] if history else "none yet"
+    asked = f"\n\n## What you were asked to check\n{focus}" if focus else ""
     return (
-        f"{brief.text}\n\n## What happened so far\n{previous}\n\n"
+        f"{brief.text}{asked}\n\n## What happened so far\n{previous}\n\n"
         f"You may run {left} more scenarios in total. Plan your next round."
     )
 

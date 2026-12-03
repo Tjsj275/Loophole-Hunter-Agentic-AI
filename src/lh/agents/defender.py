@@ -39,6 +39,12 @@ duplicate_check (fields, normalize), invoice_within_po.
 Policies differ by order date: respect which policy version applies to which orders."""
 
 
+TRANSLATE = """You turn a fix that a person at Voltaro Electronics proposed in words into exactly the
+configuration changes it describes. Do not improve it, do not add anything, do not leave anything
+out: it will be tested as proposed. Use only set_config, add_rule and modify_rule with the existing
+rule templates (see the rules files for examples)."""
+
+
 class PatchProposal(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
