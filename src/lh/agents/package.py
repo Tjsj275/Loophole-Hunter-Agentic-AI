@@ -56,7 +56,7 @@ def build_package(
     production_dir: Path,
 ) -> ChangePackage:
     changes = (*proposed, *patch)
-    impact = analyse_changes(graph, changes)
+    impact = analyse_changes(graph, proposed or patch)  # what the business change touches (§18.4)
     owners = {p.node: p.document.owner for p in graph.library.passages}
     return ChangePackage(
         package_id=f"PKG-{uuid.uuid4().hex[:8].upper()}",

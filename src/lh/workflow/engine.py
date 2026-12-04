@@ -12,6 +12,8 @@ import json
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -507,8 +509,15 @@ class Workflow:
         cost["usd"] += meter.cost_usd
         cost["seconds"] += meter.seconds
 
-    def _db(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.state / "state.db")
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        """One transaction on the state database; the file is always closed again (Windows locks it)."""
+        conn = sqlite3.connect(self.state / "state.db")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _save(self, run: Run) -> None:
         body = json.dumps(_plain(run), ensure_ascii=False)

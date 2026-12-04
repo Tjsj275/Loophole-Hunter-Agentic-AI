@@ -8,15 +8,16 @@ import pytest
 import yaml
 from worldgen.generate import main as generate_world
 
-from lh.core.settings import get_settings
+from lh.core.settings import Settings, get_settings
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Every test starts with no LH_* variables from your shell and a fresh settings cache."""
+    """Every test starts with no LH_* variables from your shell or .env and a fresh settings cache."""
     for name in list(os.environ):
         if name.startswith("LH_"):
             monkeypatch.delenv(name)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)  # your real model settings stay out
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

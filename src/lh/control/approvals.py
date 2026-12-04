@@ -12,6 +12,8 @@ import hmac
 import json
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,7 +62,7 @@ class ApprovalDesk:
         self.state_db = Path(state_db or settings.runs_dir / "state.db")
         self.state_db.parent.mkdir(parents=True, exist_ok=True)
         self.secret = secret or _secret(self.state_db.parent / "approval.key")
-        with sqlite3.connect(self.state_db) as conn:
+        with self._connect() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS used_tokens (token_id TEXT PRIMARY KEY, used_at TEXT)")
 
     def issue(self, package_id: str, fingerprint: str, approver: str, role: str, hours: int = 24) -> str:
@@ -94,7 +96,7 @@ class ApprovalDesk:
     def spend(self, approval: Approval) -> None:
         """Mark a token as used. Fails if someone else used it first."""
         try:
-            with sqlite3.connect(self.state_db) as conn:
+            with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO used_tokens VALUES (?, ?)",
                     (approval.token_id, datetime.now(UTC).isoformat()),
@@ -103,11 +105,20 @@ class ApprovalDesk:
             raise ApprovalError("the token has already been used") from exc
 
     def _is_used(self, token_id: str) -> bool:
-        with sqlite3.connect(self.state_db) as conn:
+        with self._connect() as conn:
             return (
                 conn.execute("SELECT 1 FROM used_tokens WHERE token_id = ?", (token_id,)).fetchone()
                 is not None
             )
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.state_db)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _sign(self, body: str) -> str:
         return hmac.new(self.secret, body.encode(), hashlib.sha256).hexdigest()
