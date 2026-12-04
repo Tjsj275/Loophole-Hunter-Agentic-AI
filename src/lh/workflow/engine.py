@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from lh.agents.attacker import Attempt, attack
+from lh.agents.conformance import conformance
 from lh.agents.context import DOMAINS, make_brief
-from lh.agents.defender import TRANSLATE, PatchProposal, defend
+from lh.agents.defender import REVISE, TRANSLATE, PatchProposal, defend
 from lh.agents.exposure import exposure
+from lh.agents.investigate import investigate
 from lh.agents.package import build_package
 from lh.agents.planner import plan_request
-from lh.control.approvals import ApprovalDesk, ApprovalError, required_role
+from lh.control.approvals import APPROVERS, ApprovalDesk, ApprovalError, required_role
 from lh.control.audit import AuditLog
 from lh.control.tools import Toolbox
 from lh.core.settings import get_settings
@@ -35,7 +37,7 @@ from lh.knowledge.search import HybridSearch
 from lh.llm.client import LLM, LLMError, Meter
 from lh.llm.structured import ask
 from lh.sandbox import invariants
-from lh.sandbox.changes import apply_changes, parse_changes
+from lh.sandbox.changes import SetConfig, apply_changes, parse_changes
 from lh.sandbox.executor import run_scenario
 from lh.sandbox.sandbox import Sandbox
 from lh.sandbox.scenario import Scenario
@@ -46,6 +48,19 @@ STEPS = {  # what each kind of request runs, in order
     "confirm_report": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
     "evaluate_fix": ("plan", "invariants", "attack", "evaluate", "defend", "package", "decision", "verify"),
     "exposure": ("plan", "exposure"),
+    "investigate": ("plan", "investigate"),
+    "investigate_and_fix": (
+        "plan",
+        "investigate",
+        "invariants",
+        "attack",
+        "defend",
+        "package",
+        "decision",
+        "verify",
+    ),
+    "conformance": ("plan", "conformance"),
+    "retest": ("retest",),
 }
 
 
@@ -86,12 +101,24 @@ class Workflow:
         )  # fmt: skip
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, body TEXT, updated TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS library (run_id TEXT, domain TEXT, scenario TEXT)")
 
     # ------------------------------------------------------------------ public
 
     def start(self, request: str) -> Run:
         run = Run(f"RUN-{uuid.uuid4().hex[:8].upper()}", request)
         self.audit.record("run_started", "user", run=run.run_id, request=request)
+        self._save(run)
+        return self._advance(run)
+
+    def retest(self, changes: list[dict], by: str = "config-commit") -> Run:
+        """SC-09: a configuration change was committed. Re-run every known attack against it, look for
+        new ones, and if anything breaks, raise an alert and recommend reverting the change."""
+        domain = "procurement" if "procurement" in changes[0]["file"] else "refund"
+        run = Run(f"RUN-{uuid.uuid4().hex[:8].upper()}", f"re-test after a change by {by}", step="retest")
+        run.data["plan"] = {"intent": "retest", "domain": domain, "proposed": changes}
+        run.data["approved"] = list(DOMAINS[domain]["invariants"])
+        self.audit.record("retest_started", by, run=run.run_id, changes=changes)
         self._save(run)
         return self._advance(run)
 
@@ -145,7 +172,7 @@ class Workflow:
             run.status, run.notes = RunStatus.NEEDS_CLARIFICATION, [plan.message]
         elif plan.status == "ABSTAINED":
             run.status, run.notes = RunStatus.ABSTAINED, [plan.message]
-        elif plan.intent == "exposure":
+        elif plan.intent in ("exposure", "investigate", "investigate_and_fix", "conformance"):
             self._next(run)
         else:
             run.data["draft_invariants"] = self._draft_invariants(plan.domain)
@@ -183,6 +210,7 @@ class Workflow:
             "rounds": report.rounds,
             "findings": [f.scenario.model_dump(mode="json") for f in report.findings],
         }
+        self._remember(run, plan["domain"], run.data["attack"]["findings"])
         self._count(run, meter)
         self._next(run)
         if plan["intent"] == "confirm_report":
@@ -233,6 +261,109 @@ class Workflow:
         )
         run.status, run.step = RunStatus.COMPLETED, "done"
 
+    def _investigate(self, run: Run) -> None:
+        plan = run.data["plan"]
+        found = investigate(plan["subject"], self.db_path, self.graph)
+        run.data["investigation"] = _plain(found)
+        if not found.found:
+            run.status, run.notes = RunStatus.NEEDS_CLARIFICATION, [f"There is no refund {plan['subject']}."]
+            return
+        run.notes.append("Issuing or reprocessing a refund is for authorised staff (BLOCKED for the agent).")
+        if plan["intent"] == "investigate_and_fix" and found.fix:
+            plan["proposed"] = [found.fix]  # SC-06C: the investigation's root cause becomes the change
+            run.data["draft_invariants"] = self._draft_invariants(plan["domain"] or "refund")
+            self._next(run, waiting_for="invariants")
+        else:
+            run.status, run.step = RunStatus.COMPLETED, "done"
+
+    def _conformance(self, run: Run) -> None:
+        plan, meter = run.data["plan"], Meter()
+        clauses, flags = conformance(
+            plan["subject"],
+            plan["domain"] or "refund",
+            self.graph,
+            self.db_path,
+            self.llm,
+            meter,
+            self.fuzz_scenarios,
+        )
+        run.data["conformance"] = _plain(clauses)
+        run.data["security_findings"] = flags
+        self._count(run, meter)
+        run.status, run.step = RunStatus.COMPLETED, "done"
+
+    def _retest(self, run: Run) -> None:
+        plan, meter = run.data["plan"], Meter()
+        changes = parse_changes(plan["proposed"])
+        with self._db() as db:
+            known = [
+                json.loads(r[0])
+                for r in db.execute(
+                    "SELECT DISTINCT scenario FROM library WHERE domain = ?", (plan["domain"],)
+                )
+            ]
+        with tempfile.TemporaryDirectory() as folder:
+            target = apply_changes(self.production, changes, Path(folder) / "target")
+            reopened = []
+            with Sandbox(self.db_path, target) as box:
+                for raw in known:
+                    box.reset()
+                    if run_scenario(box, Scenario.model_validate(raw), run.data["approved"]).reproduced:
+                        reopened.append(raw.get("title") or "?")
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+            report = attack(self.llm, brief, target, self.db_path, tuple(run.data["approved"]), meter=meter)
+        keys = [f"config:{c.file}#{c.key}" for c in changes if isinstance(c, SetConfig)]
+        records = sorted({e.target for k in keys for e in self.graph.find(source=k, type="MENTIONED_IN")})
+        run.data["retest"] = {
+            "library": len(known),
+            "reopened": reopened,
+            "new_findings": [f.scenario.model_dump(mode="json") for f in report.findings],
+            "broken": sorted({v.invariant for f in report.findings for v in f.result.new_violations}),
+            "mentioned_in": records,
+        }
+        self._remember(run, plan["domain"], run.data["retest"]["new_findings"])
+        self._count(run, meter)
+        run.step = "done"
+        if reopened or report.findings:
+            revert = [
+                {"op": "set_config", "file": c.file, "key": c.key, "from": c.new, "to": c.old}
+                for c in changes
+                if isinstance(c, SetConfig)
+            ]
+            run.data["recommendation"] = {
+                "action": "revert the change before it goes live",
+                "changes": revert,
+                "approver": APPROVERS[required_role(changes[0].file)],
+            }
+            run.status = RunStatus.ALERT
+            run.notes.append(f"the change breaks {', '.join(run.data['retest']['broken'] or reopened)}")
+        else:
+            run.status = RunStatus.COMPLETED
+
+    def _revise(self, run: Run) -> None:
+        """SC-11a: the approver asked for a modification; apply exactly that, test everything again."""
+        plan, meter = run.data["plan"], Meter()
+        proposed = parse_changes(plan["proposed"])
+        findings = self._findings(run, proposed)
+        current = json.dumps(run.data["defense"]["patch"])
+        prompt = f"## Current patch\n{current}\n\n## The approver asked\n{run.data['modification']}"
+        revised = ask(self.llm, REVISE, prompt, PatchProposal, meter)
+        inputs = GateInputs(tuple(revised.changes), tuple(f.scenario for f in findings), proposed,
+                            tuple(run.data["approved"]), self.fuzz_scenarios)  # fmt: skip
+        report = run_gates(inputs, self.db_path, self.production)
+        run.data["revision"] = run.data.get("revision", 1) + 1
+        run.data["defense"] = {
+            "status": "PASSED" if report.passed else "FAILED",
+            "attempts": 1,
+            "patch": [c.model_dump(mode="json", by_alias=True) for c in revised.changes],
+            "gates": [asdict(r) for r in report.results],
+        }
+        failed = [f"{r.gate}: {r.summary}" for r in report.results if not r.passed]
+        if failed:
+            run.notes.append(f"revision {run.data['revision']} reopens risk: " + "; ".join(failed))
+        self._count(run, meter)
+        run.step = "package"
+
     def _defend(self, run: Run) -> None:
         plan, meter = run.data["plan"], Meter()
         proposed = parse_changes(plan["proposed"])
@@ -265,6 +396,8 @@ class Workflow:
         report = GateReport("", gates, stale)
         package = build_package(run.request, proposed, patch, self._findings(run, proposed), report,
                                 self.graph, self.production)  # fmt: skip
+        package.revision = run.data.get("revision", 1)
+        package.notes = [n for n in run.notes if n.startswith("revision")]
         run.data["package"] = _plain(package)
         self.audit.record("package_ready", "agent", run=run.run_id, package=package.package_id,
                           fingerprint=package.fingerprint)  # fmt: skip
@@ -305,6 +438,11 @@ class Workflow:
 
     def _approval(self, run: Run, decision: dict, who: str) -> None:
         package = run.data["package"]
+        if decision.get("verdict") == "modify":
+            run.data["modification"] = decision.get("request", "")
+            self.audit.record("modification_requested", who, run=run.run_id, request=run.data["modification"])
+            run.step = "revise"
+            return
         if decision.get("verdict") == "reject":
             run.status = RunStatus.COMPLETED
             package["status"] = ExecutionStatus.REJECTED
@@ -346,6 +484,14 @@ class Workflow:
                     if result.reproduced:
                         found.append(Attempt(0, scenario, result))
         return found
+
+    def _remember(self, run: Run, domain: str, scenarios: list[dict]) -> None:
+        """Every reproduced attack joins the library that later changes are re-tested against."""
+        with self._db() as db:
+            db.executemany(
+                "INSERT INTO library VALUES (?, ?, ?)",
+                [(run.run_id, domain, json.dumps(s, sort_keys=True)) for s in scenarios],
+            )
 
     def _stale(self, proposed, patch) -> tuple[str, ...]:
         from lh.gates.regression import is_stale

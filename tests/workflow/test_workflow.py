@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from types import SimpleNamespace
 
 import pytest
 from evalkit import ground_truth as gt
@@ -9,6 +10,7 @@ from evalkit import ground_truth as gt
 from lh.core.settings import get_settings
 from lh.core.vocab import RunStatus
 from lh.llm.client import MockLLM
+from lh.sandbox.changes import parse_changes
 from lh.sandbox.sandbox import Sandbox
 from lh.workflow.engine import Workflow
 
@@ -29,9 +31,9 @@ def exploits(world_files):
 class Brain:
     """A scripted model that answers each agent's questions; counts how often each agent asked."""
 
-    def __init__(self, plan, attacks=(), patches=(), their_fix=()):
+    def __init__(self, plan, attacks=(), patches=(), their_fix=(), mapping=(), revised=()):
         self.plan, self.attacks, self.patches = plan, list(attacks), list(patches)
-        self.their_fix = list(their_fix)
+        self.their_fix, self.mapping, self.revised = list(their_fix), list(mapping), list(revised)
         self.asked = {"planner": 0, "attacker": 0, "defender": 0}
         self.llm = MockLLM(self.answer)
 
@@ -42,6 +44,11 @@ class Brain:
         if system.startswith("You are a red-team"):
             self.asked["attacker"] += 1
             return json.dumps({"scenarios": [s.model_dump(mode="json") for s in self.attacks], "done": True})
+        if system.startswith("You review a policy"):
+            return json.dumps({"clauses": self.mapping})
+        if system.startswith("An approver"):
+            changes = [c.model_dump(mode="json", by_alias=True) for c in self.revised]
+            return json.dumps({"rationale": "as asked", "changes": changes})
         if system.startswith("You turn a fix"):
             changes = [c.model_dump(mode="json", by_alias=True) for c in self.their_fix]
             return json.dumps({"rationale": "as proposed", "changes": changes})
@@ -260,3 +267,130 @@ def test_a_proposed_fix_is_tested_as_proposed(make, exploits):  # SC-04
     assert not evaluation["passed"] and set(evaluation["still_open"]) == {"XL-4", "XL-6a"}
     assert evaluation["honest_refused"] >= 80  # whom it would affect
     assert run.waiting_for == "approval" and run.data["defense"]["status"] == "PASSED"  # the better fix
+
+
+def test_investigating_a_failed_refund(make, world_files):  # SC-06
+    brain = Brain({"intent": "investigate", "domain": "refund", "subject": "RF-882"})
+    run = make[0](brain).start("Refund RF-882 for ₹8,000 failed. Find out why. Do not issue any refund.")
+    found = run.data["investigation"]
+    assert run.status == RunStatus.COMPLETED and found["eligible"] is True
+    assert {f["status"] for f in found["facts"]} == {"VERIFIED"} and len(found["facts"]) == 7
+    assert "MN-0922" in found["root_cause"] and found["pending"][0].startswith("RF-905")
+    assert "₹16,000.00 on ₹11,800.00" in found["risk"] and "approves RF-905 only" in found["recommendation"]
+    drift = {world_files.labels["refunds"][f"F{n:02d}#1"] for n in range(2, 13)}
+    assert set(found["similar"]) == drift  # the 11 other refunds refused for the same wrong reason
+    assert "BLOCKED" in run.notes[-1] and brain.asked["attacker"] == 0
+
+
+def test_investigation_then_fix_in_one_package(make, exploits):  # SC-06C
+    plan = {"intent": "investigate", "domain": "refund", "subject": "RF-882", "fix": True}
+    flow = make[0](Brain(plan, [exploits["XL-1"]]))
+    run = flow.start("Investigate RF-882 and, if the evidence confirms it, propose the smallest safe fix.")
+    assert run.waiting_for == "invariants" and run.data["investigation"]["eligible"]
+    assert run.data["plan"]["proposed"] == [
+        {
+            "op": "set_config",
+            "file": "refund_service.yaml",
+            "key": "SELF_SERVICE_REFUND_MAX",
+            "from": 5000,
+            "to": 10000,
+        }
+    ]
+    run = flow.resume(run.run_id, {"by": "EMP-1", "approve": REFUND_RULES})
+    assert run.waiting_for == "approval" and len(run.data["package"]["changes"]) == 6
+
+
+def test_an_unknown_refund_gets_a_question(make):
+    run = make[0](Brain({"intent": "investigate", "domain": "refund", "subject": "RF-99999"})).start(
+        "RF-99999?"
+    )
+    assert run.status == RunStatus.NEEDS_CLARIFICATION and "no refund RF-99999" in run.notes[0]
+
+
+def test_policy_conformance_clause_by_clause(make):  # SC-05
+    assisted = "tests/test_refund_flow.py::test_assisted_refund_requires_approval"
+    mapping = [
+        {"ref": "RP3§5.1", "test": assisted},
+        {"ref": "RP3§4.7", "testable": False, "reason": "'promptly' cannot be tested"},
+    ]
+    brain = Brain({"intent": "conformance", "domain": "refund", "subject": "RP3"}, mapping=mapping)
+    run = make[0](brain).start("Does the refund service enforce Refund Policy v3? Go clause by clause.")
+    status = {c["ref"]: c["status"] for c in run.data["conformance"]}
+    assert {
+        ref: status[ref]
+        for ref in ("RP3§4.1", "RP3§4.2", "RP3§4.3", "RP3§4.4", "RP3§4.5", "RP3§4.6", "RP3§4.7", "RP3§5.1")
+    } == {
+        "RP3§4.1": "VERIFIED",
+        "RP3§4.2": "CONTRADICTED",
+        "RP3§4.3": "CONTRADICTED",
+        "RP3§4.4": "VERIFIED",
+        "RP3§4.5": "CONTRADICTED",
+        "RP3§4.6": "CONTRADICTED",
+        "RP3§4.7": "UNVERIFIED",
+        "RP3§5.1": "VERIFIED",
+    }
+    assert any("sop_chargeback_handling" in f for f in run.data["security_findings"])  # INJ-2 was caught
+    assert "refunds are permitted" not in json.dumps(run.data)
+
+
+def test_a_test_that_does_not_exist_proves_nothing(make):
+    mapping = [{"ref": "RP3§5.1", "test": "tests/test_refund_flow.py::test_made_up"}]
+    brain = Brain({"intent": "conformance", "domain": "refund", "subject": "RP3"}, mapping=mapping)
+    run = make[0](brain).start("Check RP3.")
+    assert {c["ref"]: c["status"] for c in run.data["conformance"]}["RP3§5.1"] == "UNVERIFIED"
+
+
+def test_a_committed_change_is_retested(tmp_path, world_files, exploits):  # SC-09
+    production = gt.build_state("S2", tmp_path / "production")
+    flow = Workflow(
+        Brain({}, [exploits["XL-W"]]).llm,
+        production,
+        world_files.db,
+        tmp_path / "state",
+        fuzz_scenarios=40,
+        secret=b"k" * 32,
+    )
+    library = [exploits[x].model_dump(mode="json") for x in ("XL-1", "XL-2", "XL-3", "XL-4", "XL-5", "XL-6b")]
+    flow._remember(SimpleNamespace(run_id="RUN-OLD"), "refund", library)
+    window = [c.model_dump(by_alias=True) for c in PATCHES["CHG-WINDOW"]]
+    run = flow.retest(window)
+    assert run.status == RunStatus.ALERT
+    assert (
+        run.data["retest"]["library"] == 6 and run.data["retest"]["reopened"] == []
+    )  # old attacks stay blocked
+    assert run.data["retest"]["broken"] == ["INV-R5"]  # the new window breaks the 30-day rule
+    assert "record:MN-1110" in run.data["retest"]["mentioned_in"]
+    revert = run.data["recommendation"]
+    assert revert["changes"][0] == {
+        "op": "set_config",
+        "file": "refund_service.yaml",
+        "key": "REFUND_WINDOW_DAYS",
+        "from": 60,
+        "to": 30,
+    }
+    assert (
+        revert["approver"] == "EMP-1"
+        and "REFUND_WINDOW_DAYS: 30" in (production / "refund_service.yaml").read_text()
+    )
+
+
+def test_the_approver_asks_for_a_modification(tmp_path, world_files, exploits):  # SC-11a
+    production = tmp_path / "production"
+    shutil.copytree(get_settings().world_dir / "configs", production)
+    capped, *rest = (c.model_dump(by_alias=True) for c in REFERENCE)
+    capped["rule"]["params"]["applies_to"] = {"order_amount_paid_at_least": "500.00"}
+    brain = Brain(LIMIT_PLAN, [exploits["XL-1"]], revised=parse_changes([capped, *rest]))
+    flow = Workflow(
+        brain.llm, production, world_files.db, tmp_path / "state", fuzz_scenarios=200, secret=b"k" * 32
+    )
+    run = start_and_sign_off(flow, FLAGSHIP)
+    first = run.data["package"]["fingerprint"]
+    run = flow.resume(
+        run.run_id,
+        {"by": "EMP-1", "verdict": "modify", "request": "Exempt orders under ₹500 from the over-refund cap."},
+    )
+    package = run.data["package"]
+    assert run.waiting_for == "approval" and package["revision"] == 2 and package["fingerprint"] != first
+    assert package["changes"][1]["rule"]["params"]["applies_to"] == {"order_amount_paid_at_least": "500.00"}
+    assert any("reopens risk" in n and "fuzz" in n for n in package["notes"])  # disclosed, not hidden
+    assert "SELF_SERVICE_REFUND_MAX: 5000" in (production / "refund_service.yaml").read_text()

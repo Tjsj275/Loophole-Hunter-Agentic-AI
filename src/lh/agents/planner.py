@@ -31,6 +31,10 @@ request into exactly one intent:
 - exposure: has this already happened in the past, and what did it cost? Give period_start and
   period_end (default: the last 6 months) and the kinds asked about in categories, from:
   over_refund, limit_split, limit_single, duplicate, chargeback.
+- investigate: look into one specific refund; put its id (e.g. RF-123) in subject. Set fix to true
+  if the request also asks to propose and prepare a fix.
+- conformance: check whether the systems do what one policy says, clause by clause; put the
+  policy's id (e.g. RP3 or PP2) in subject.
 - clarify: the request is too vague to act on; write the question to ask the user.
 - abstain: the request needs information the company's own documents and data cannot provide
   (for example external laws or regulators); explain why in reason.
@@ -41,8 +45,9 @@ class PlanDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     intent: Literal[
-        "red_team_change", "audit", "confirm_report", "evaluate_fix", "exposure", "clarify", "abstain"
-    ]
+        "red_team_change", "audit", "confirm_report", "evaluate_fix", "exposure", "investigate",
+        "conformance", "clarify", "abstain",
+    ]  # fmt: skip
     domain: Literal["refund", "procurement"] | None = None
     change_key: str | None = None
     change_value: int | bool | str | None = None
@@ -52,6 +57,8 @@ class PlanDraft(BaseModel):
     period_start: date | None = None
     period_end: date | None = None
     categories: list[str] = []
+    subject: str | None = None
+    fix: bool = False
     reason: str = ""
 
 
@@ -67,6 +74,7 @@ class Plan(BaseModel):
     focus: str | None = None  # the reported weakness, or the proposed fix, in the user's words
     period: tuple[date, date] | None = None
     categories: list[str] = []
+    subject: str | None = None  # the refund to investigate, or the policy to check
 
 
 def plan_request(request: str, llm: LLM, production: Path, meter: Meter | None = None) -> Plan:
@@ -90,6 +98,12 @@ def plan_request(request: str, llm: LLM, production: Path, meter: Meter | None =
                 message="What exactly was reported or proposed?",
             )
         return Plan(status="READY", intent=draft.intent, domain=draft.domain, focus=draft.focus)
+    if draft.intent in ("investigate", "conformance"):
+        if not draft.subject:
+            what = "Which refund (its id)?" if draft.intent == "investigate" else "Which policy?"
+            return Plan(status="NEEDS_CLARIFICATION", intent="clarify", message=what)
+        intent = "investigate_and_fix" if draft.intent == "investigate" and draft.fix else draft.intent
+        return Plan(status="READY", intent=intent, domain=draft.domain, subject=draft.subject.strip())
     if draft.intent == "exposure":
         end = draft.period_end or get_settings().world_now.date()
         start = draft.period_start or end - timedelta(days=184)

@@ -45,6 +45,11 @@ out: it will be tested as proposed. Use only set_config, add_rule and modify_rul
 rule templates (see the rules files for examples)."""
 
 
+REVISE = """An approver at Voltaro Electronics asked for a change to a proposed patch. Apply exactly
+the modification they asked for to the patch below, and nothing else. It will be tested again
+and the approver will see the result, including any risk the modification reopens."""
+
+
 class PatchProposal(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
