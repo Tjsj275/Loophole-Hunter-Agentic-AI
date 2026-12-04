@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     llm_timeout_s: float = 60.0
     llm_max_retries: int = 3
     llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"  # Claude only
+    llm_reasoning_effort: Literal["low", "medium", "high"] | None = None  # OpenAI-compatible reasoning models
+    llm_max_output_tokens: int | None = None  # some free tiers count this against their per-minute limit
     llm_price_input: float = 0.0  # US dollars per million tokens, for models without a known price
     llm_price_output: float = 0.0
     llm_requests_per_minute: int = 0  # free tiers allow about 30; 0 = no limit

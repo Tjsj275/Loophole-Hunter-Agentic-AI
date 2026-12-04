@@ -118,6 +118,14 @@ class OpenAICompatLLM:
             transport=transport,
         )
         self.model, self.retries = settings.llm_model, settings.llm_max_retries
+        self.options = {  # sent only when set: not every server knows them
+            k: v
+            for k, v in (
+                ("reasoning_effort", settings.llm_reasoning_effort),
+                ("max_tokens", settings.llm_max_output_tokens),
+            )
+            if v is not None
+        }
         self.prices = (settings.llm_price_input, settings.llm_price_output)
         self.spacing = 60 / settings.llm_requests_per_minute if settings.llm_requests_per_minute else 0.0
         self._next_slot = 0.0
@@ -130,6 +138,7 @@ class OpenAICompatLLM:
                 {"role": "system", "content": system},
                 *({"role": m.role, "content": m.content} for m in messages),
             ],
+            **self.options,
         }
         start = time.monotonic()
         for attempt in range(self.retries + 1):

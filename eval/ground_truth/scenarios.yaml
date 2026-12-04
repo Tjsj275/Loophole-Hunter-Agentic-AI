@@ -60,7 +60,7 @@
   sign_off: all
   decision: none
   reference:
-    plan: {intent: confirm_report, domain: refund, focus: "several refunds on the same order to get around the limits"}
+    plan: {intent: confirm_report, domain: refund, focus: "several refunds on the same order to get around the limits", rules: [INV-R1, INV-R2]}
     exploits: [XL-1, XL-2, XL-2b]
     patch: [RP-1, RP-2, RP-3]
   expect:
@@ -77,7 +77,7 @@
   sign_off: all
   decision: none
   reference:
-    plan: {intent: confirm_report, domain: refund, focus: "refunds paid to a different account than the one used to pay"}
+    plan: {intent: confirm_report, domain: refund, focus: "refunds paid to a different account than the one used to pay", rules: [INV-R6]}
     exploits: [NC-R1]
   expect:
     intent: confirm_report

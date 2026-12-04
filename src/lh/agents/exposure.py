@@ -14,8 +14,8 @@ from lh.core.money import format_inr
 from lh.sandbox import invariants
 
 CATEGORIES = {
-    "over_refund": "more refunded than was paid (INV-R1)",
-    "limit_split": "self-service limit exceeded across several refunds (INV-R2)",
+    "over_refund": "split refunds beyond the amount paid: an order's refunds exceed what was paid (INV-R1)",
+    "limit_split": "split refunds around the limit: one order's self-service refunds exceed it (INV-R2)",
     "limit_single": "self-service limit exceeded by a single refund (INV-R2)",
     "duplicate": "the same request paid twice (INV-R4)",
     "chargeback": "refunded while a chargeback was open or lost (INV-R3)",

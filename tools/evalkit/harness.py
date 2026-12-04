@@ -45,6 +45,7 @@ class Outcome:
     tokens: int = 0
     cost_usd: float = 0.0
     error: str | None = None
+    notes: list[str] = field(default_factory=list)  # what the run itself reported (why it stopped, ...)
 
     @property
     def passed(self) -> bool:
@@ -75,6 +76,7 @@ def evaluate(
     cost = run.data.get("cost", {})
     outcome.calls, outcome.tokens = cost.get("calls", 0), cost.get("tokens", 0)
     outcome.cost_usd = round(cost.get("usd", 0.0), 4)
+    outcome.notes = [n[:300] for n in run.notes]
     _grade(outcome, scenario, run, flow, production, before, db_path, work)
     return outcome
 
@@ -352,6 +354,9 @@ def write_report(outcomes: list[Outcome], extra: dict, folder: Path) -> Path:
             f"{k} {v:.2f}" if isinstance(v, float) else f"{k} {v}" for k, v in o.metrics.items()
         )
         lines.append(f"| {o.id} | {o.status} | {verdict} | {metrics} | {o.seconds}s |")
+    problems = [(o.id, n) for o in outcomes if not o.passed for n in o.notes]
+    if problems:
+        lines += ["", "## Notes from failed runs", "", *(f"- {i}: {n}" for i, n in problems)]
     lines += ["", "## Summary", "", *(f"- **{k}**: {v}" for k, v in body["summary"].items())]
     lines += ["", "## Experiments", "", "```json", json.dumps(extra, indent=2), "```"]
     path = folder / "summary.md"

@@ -32,7 +32,7 @@ def ask[T: BaseModel](
     """The model's answer as a validated `schema` object."""
     instructions = (
         f"{system}\n\nAnswer with one JSON object only, no other text. It must match this JSON schema:\n"
-        f"{json.dumps(schema.model_json_schema(), separators=(',', ':'))}"
+        f"{json.dumps(_untitled(schema.model_json_schema()), separators=(',', ':'))}"
     )
     messages = [Message("user", prompt)]
     attempts = []
@@ -47,11 +47,28 @@ def ask[T: BaseModel](
             problems = "; ".join(
                 f"{'.'.join(map(str, e['loc'])) or 'answer'}: {e['msg']}" for e in exc.errors()[:10]
             )
-        messages += [
-            Message("assistant", reply.text),
-            Message("user", f"That answer is not valid ({problems}). Send the corrected JSON object only."),
+        cut = "EOF while parsing" in problems  # the answer was cut off: free tiers cap its length
+        hint = " It was cut off: send a shorter one (fewer items, shorter texts)." if cut else ""
+        messages = [  # only the latest attempt, trimmed: repairs must not outgrow the request limit
+            messages[0],
+            Message("assistant", reply.text[:ECHO_CHARS] or "(an empty answer)"),
+            Message(
+                "user", f"That answer is not valid ({problems}).{hint} Send the corrected JSON object only."
+            ),
         ]
     raise LLMOutputError(f"no valid {schema.__name__} after {repairs + 1} attempts", attempts)
+
+
+ECHO_CHARS = 2000  # how much of a bad answer is shown back to the model
+
+
+def _untitled(schema):
+    """The schema without pydantic's decorative "title" entries: the same rules in fewer tokens."""
+    if isinstance(schema, dict):
+        return {k: _untitled(v) for k, v in schema.items() if not (k == "title" and isinstance(v, str))}
+    if isinstance(schema, list):
+        return [_untitled(v) for v in schema]
+    return schema
 
 
 def _json_part(text: str) -> str:

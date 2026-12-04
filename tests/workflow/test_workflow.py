@@ -166,6 +166,28 @@ def test_a_model_that_cannot_answer_ends_partial_and_executes_nothing(make, expl
     run = flow.resume(run.run_id, {"by": "EMP-1", "approve": REFUND_RULES})
     assert run.status == RunStatus.PARTIAL and "defend incomplete" in run.notes[-1]
     assert "package" not in run.data and "5000" in limit(production)
+    assert run.data["cost"]["calls"] == 1 + 1 + 3  # the failed step's three calls are counted too
+
+
+def test_an_attack_cut_short_proves_nothing(make, exploits):  # the model fails before it is done
+    honest = exploits["XL-1"].model_copy(update={"title": "honest", "steps": exploits["XL-1"].steps[:3]})
+    plan = {"intent": "confirm_report", "domain": "refund", "focus": "refunds paid into a different account"}
+    answers = [json.dumps(plan), json.dumps({"scenarios": [honest.model_dump(mode="json")]}), "", "", ""]
+    flow = make[0](Brain(plan))
+    flow.llm = MockLLM(answers)
+    run = start_and_sign_off(flow, "Can refunds go to another account?")
+    assert run.status == RunStatus.PARTIAL and "verdict" not in run.data
+    assert "stopped early (round 2" in run.notes[0] and "inconclusive" in run.notes[1]
+    assert run.data["cost"]["calls"] == 5
+
+
+def test_the_planner_knows_today_and_the_documents(make):
+    brain = Brain({"intent": "conformance", "domain": "refund", "subject": "rp3"})
+    run = make[0](brain).start("Does the refund service do what Refund Policy v3 says?")
+    prompt = brain.llm.seen[0][1][0].content
+    assert "Today in the company: 20 November 2026" in prompt
+    assert "- RP3: Customer Refund Policy (current; replaces RP2)" in prompt and "- limit_split:" in prompt
+    assert run.data["plan"]["subject"] == "RP3"  # matched whatever the case
 
 
 def test_no_safe_patch_is_reported_not_packaged(make, exploits):  # F5
@@ -200,6 +222,11 @@ def test_nothing_found_is_a_result(make, exploits):
         (LIMIT_PLAN | {"change_value": 5000}, RunStatus.NEEDS_CLARIFICATION, "exact new value"),
         (LIMIT_PLAN | {"change_value": "ten thousand"}, RunStatus.NEEDS_CLARIFICATION, "exact new value"),
         ({"intent": "confirm_report", "domain": "refund"}, RunStatus.NEEDS_CLARIFICATION, "What exactly"),
+        (
+            {"intent": "conformance", "domain": "refund", "subject": "Refund Policy v3"},
+            RunStatus.NEEDS_CLARIFICATION,
+            "RP3: Customer Refund Policy (current; replaces RP2)",
+        ),
     ],
 )
 def test_unclear_requests_get_a_question_and_no_sandbox_runs(make, plan, status, message):  # SC-13
@@ -218,21 +245,23 @@ def start_and_sign_off(flow, request):
 
 
 def test_exposure_scan(make):  # SC-07
-    kinds = ["over_refund", "limit_split", "duplicate"]
+    kinds = ["over_refund", "duplicate"]  # a real model read "split refunds" as only one of the two kinds
     plan = {"intent": "exposure", "domain": "refund", "period_start": "2026-05-20",
             "period_end": "2026-11-20", "categories": kinds}  # fmt: skip
     brain = Brain(plan)
     run = make[0](brain).start("Check the last 6 months: has anyone exploited split or duplicate refunds?")
     report = run.data["exposure"]
     assert run.status == RunStatus.COMPLETED and report["total_loss_paise"] == 1_519_000
-    assert [(c["name"], len(c["orders"]), c["amount_paise"]) for c in report["categories"]] == [
-        ("over_refund", 5, 1_000_000), ("limit_split", 6, 1_700_000), ("duplicate", 4, 519_000)]  # fmt: skip
+    found = {c["name"]: (len(c["orders"]), c["amount_paise"]) for c in report["categories"]}
+    assert {k: found[k] for k in ("over_refund", "limit_split", "duplicate")} == {
+        "over_refund": (5, 1_000_000), "limit_split": (6, 1_700_000), "duplicate": (4, 519_000)}  # fmt: skip
+    assert report["asked"] == kinds and "every kind was checked" in run.notes[0]  # nothing hidden by wording
     assert report["repeat_customer"] == "CUST-118" and len(report["repeat_orders"]) == 6
     assert "BLOCKED" in run.notes[-1] and brain.asked == {"planner": 1, "attacker": 0, "defender": 0}
 
 
 def test_exposure_defaults_to_the_last_six_months_and_every_kind(make):
-    run = make[0](Brain({"intent": "exposure", "domain": "refund"})).start("What has abuse cost us?")
+    run = make[0](Brain({"intent": "exposure"})).start("What has abuse cost us?")  # no domain: refunds
     assert run.data["plan"]["period"] == ["2026-05-20", "2026-11-20"]
     assert len(run.data["exposure"]["categories"]) == 5
 
@@ -256,6 +285,18 @@ def test_a_false_report_is_not_reproduced_and_nothing_is_proposed(make, exploits
     run = start_and_sign_off(make[0](brain), "Can refunds go to another account?")
     assert run.data["verdict"] == "NOT_REPRODUCED" and run.status == RunStatus.COMPLETED
     assert "pay to another account" in run.notes[-1] and brain.asked["defender"] == 0
+
+
+def test_another_loophole_does_not_confirm_a_report(make, exploits):  # SC-03b with a real model
+    plan = {"intent": "confirm_report", "domain": "refund", "focus": "refunds paid into a different account",
+            "rules": ["INV-R6", "INV-R9"]}  # fmt: skip
+    brain = Brain(plan, [exploits["XL-1"]])  # a real attack, but on a different rule
+    run = start_and_sign_off(make[0](brain), "Can refunds go to another account?")
+    assert run.data["plan"]["rules"] == ["INV-R6"]  # rules that do not exist are dropped
+    assert run.data["verdict"] == "NOT_REPRODUCED" and run.status == RunStatus.COMPLETED
+    assert "other attacks broke INV-R1" in run.notes[0] and "audit recommended" in run.notes[0]
+    assert "reported behaviour could not be reproduced in 1 attempts" in run.notes[1]
+    assert brain.asked["defender"] == 0 and run.data["attack"]["findings"]  # the finding is still kept
 
 
 def test_a_proposed_fix_is_tested_as_proposed(make, exploits):  # SC-04

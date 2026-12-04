@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lh.attack.random_attacker import RandomAttacker
 from lh.gates.regression import run_enterprise_suite
@@ -37,6 +37,11 @@ class ClauseMapping(BaseModel):
     test: str | None = None
     testable: bool = True
     reason: Annotated[str, Field(max_length=500)] = ""
+
+    @field_validator("ref")
+    @classmethod
+    def _plain_ref(cls, ref: str) -> str:
+        return ref.strip().strip("[]").strip()  # models copy the brackets the clauses are shown in
 
 
 class Mappings(BaseModel):

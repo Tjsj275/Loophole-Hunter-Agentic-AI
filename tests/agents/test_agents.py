@@ -82,6 +82,38 @@ def test_bad_sql_is_reported_back_not_fatal(world):
     assert report.queries == 2 and report.attempts == []
 
 
+def test_the_brief_says_what_day_it_is(world):  # real models assume their own calendar otherwise
+    _, s1, *_ = world
+    assert "20 November 2026" in make_brief("refund", s1).text
+
+
+def test_a_model_failing_later_keeps_what_was_found(world):
+    db, s1, _, exploits = world
+    llm = MockLLM([round_(exploits["XL-1"]), "", "", ""])  # round 2: three empty answers
+    report = attack(llm, make_brief("refund", s1), s1, db)
+    assert [a.scenario.title for a in report.findings] == ["XL-1"]
+    assert report.rounds == 1 and report.stopped.startswith("round 2")
+
+
+def test_the_history_stays_small_and_keeps_the_latest_answers():
+    from lh.agents.attacker import HISTORY_CHARS, _history
+
+    rows = [[f"ORD-{i:04d}", "x" * 40] for i in range(10)]
+    history = [{"round": n, "query_results": [{"sql": "SELECT 1", "rows": rows}],
+                "scenario_results": [{"title": f"try {n}", "broke": [], "error": None, "steps": []}]}
+               for n in range(1, 21)]  # fmt: skip
+    text = _history(history)
+    assert len(text) <= HISTORY_CHARS and '"round": 20' in text and "ORD-0009" in text
+    assert text.count("ORD-0000") == 1  # older rounds keep their results but not their query answers
+    assert _history([]) == "none yet"
+
+
+def test_clause_refs_are_read_with_or_without_brackets():  # models copy how clauses are shown
+    from lh.agents.conformance import ClauseMapping
+
+    assert ClauseMapping(ref=" [RP3§5.1] ").ref == ClauseMapping(ref="RP3§5.1").ref == "RP3§5.1"
+
+
 def test_scenarios_outside_the_action_grammar_never_run(world):
     db, s1, *_ = world
     bad = json.dumps({"scenarios": [{"steps": [{"action": "issue_refund", "amount": "1"}]}]})

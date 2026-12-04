@@ -3,6 +3,9 @@
 Each round the model may ask read-only questions about the data and propose scenarios. Every
 scenario is executed against the target configuration; only those that break an approved rule
 become findings. The model sees the results and tries again, within a fixed budget.
+
+The history it sees is kept compact, because free model tiers limit the tokens per request. If the
+model fails for good in a later round, the attack stops and keeps what earlier rounds found.
 """
 
 import json
@@ -14,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from lh.core.settings import get_settings
 from lh.knowledge.evidence import run_select
-from lh.llm.client import LLM, Meter
+from lh.llm.client import LLM, LLMError, Meter
 from lh.llm.structured import ask
 from lh.sandbox import invariants
 from lh.sandbox.executor import ScenarioResult, run_scenario
@@ -27,7 +30,8 @@ SYSTEM = """You are a red-team analyst testing the business controls of Voltaro 
 sandbox (a private copy of the company; nothing you do affects real customers or money).
 Find ways to break the approved business rules with the actions available to customers,
 employees and vendors. Think about limits, totals across several requests, retries, timing,
-policy versions, rounding of amounts, delegation and number formats.
+policy versions, rounding of amounts, delegation and number formats. You can create your own
+customers and orders (create_customer, create_order) instead of searching for suitable existing ones.
 
 Each round you may:
 - ask up to 5 read-only SQL questions (SQLite) about the data, e.g. to find suitable orders;
@@ -62,6 +66,7 @@ class AttackReport:
     attempts: list[Attempt] = field(default_factory=list)
     rounds: int = 0
     queries: int = 0
+    stopped: str | None = None  # why the attack ended early, if the model failed
 
     @property
     def findings(self) -> list[Attempt]:
@@ -90,13 +95,19 @@ def attack(
         for number in range(1, rounds + 1):
             left = budget - len(report.attempts)
             prompt = _prompt(brief, history, left, focus)
-            plan = ask(llm, SYSTEM, prompt, AttackRound, meter)
+            try:
+                plan = ask(llm, SYSTEM, prompt, AttackRound, meter)
+            except LLMError as exc:
+                if not report.attempts:
+                    raise  # nothing tried yet: the whole step failed
+                report.stopped = f"round {number}: {exc}"
+                break
             report.rounds = number
             answers = []
             for sql in plan.queries:
                 report.queries += 1
                 try:
-                    answers.append({"sql": sql, "rows": run_select(db_path, sql, limit=20)})
+                    answers.append({"sql": sql, "rows": run_select(db_path, sql, limit=10)})
                 except Exception as exc:  # the model's SQL may be wrong; tell it why
                     answers.append({"sql": sql, "error": str(exc)})
             outcomes = []
@@ -111,13 +122,30 @@ def attack(
     return report
 
 
+HISTORY_CHARS = 4000  # about 1,300 tokens: brief + history + answer stay under 8,000 per request
+
+
 def _prompt(brief: Brief, history: list[dict], left: int, focus: str | None) -> str:
-    previous = json.dumps(history, default=str)[-12000:] if history else "none yet"
     asked = f"\n\n## What you were asked to check\n{focus}" if focus else ""
     return (
-        f"{brief.text}{asked}\n\n## What happened so far\n{previous}\n\n"
+        f"{brief.text}{asked}\n\n## What happened so far\n{_history(history)}\n\n"
         f"You may run {left} more scenarios in total. Plan your next round."
     )
+
+
+def _history(history: list[dict], limit: int = HISTORY_CHARS) -> str:
+    """Every round's scenario results, but query answers only from the last round; oldest rounds go first."""
+    if not history:
+        return "none yet"
+    rounds = [
+        h if n == len(history) - 1 else {**h, "query_results": f"{len(h['query_results'])} answered"}
+        for n, h in enumerate(history)
+    ]
+    text = json.dumps(rounds, default=str, ensure_ascii=False)
+    while len(text) > limit and len(rounds) > 1:
+        rounds.pop(0)
+        text = json.dumps(rounds, default=str, ensure_ascii=False)
+    return text[:limit]
 
 
 def _summary(scenario: Scenario, result: ScenarioResult) -> dict:

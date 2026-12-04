@@ -53,6 +53,16 @@ def test_the_schema_is_part_of_the_instructions():
     ask(llm, "Be careful.", "q", Verdict)
     system = llm.seen[0][0]
     assert system.startswith("Be careful.") and '"confidence"' in system
+    assert '"title"' not in system  # pydantic's decorative titles cost tokens and say nothing
+
+
+def test_repairs_stay_small():  # free tiers refuse requests above a token limit
+    cut_off = '{"verdict": "CONFIRMED", "confidence": 0.9, "notes": "' + "x" * 5000
+    llm = MockLLM([cut_off, "", '{"verdict": "x", "confidence": 1}'])
+    assert ask(llm, "s", "q", Verdict).verdict == "x"
+    first, second = llm.seen[1][1], llm.seen[2][1]
+    assert len(first[1].content) == 2000 and "It was cut off: send a shorter one" in first[2].content
+    assert len(second) == 3 and second[1].content == "(an empty answer)"  # only the latest attempt
 
 
 # --- OpenAI-compatible servers (no network: a fake transport answers) -------------------------
@@ -85,6 +95,19 @@ def test_openai_compatible_answer_and_cost():
     assert (reply.text, reply.input_tokens, reply.output_tokens, reply.cost_usd) == ("hi", 1000, 500, 0.002)
     sent = calls[0]
     assert sent.headers["authorization"] == "Bearer secret" and b'"role":"system"' in sent.content
+
+
+def test_reasoning_effort_and_output_cap_are_sent_only_when_set():
+    import json
+
+    transport, calls = server(OK, OK)
+    openai(transport).complete("sys", [Message("user", "a")])
+    openai(transport, llm_reasoning_effort="low", llm_max_output_tokens=2500).complete(
+        "s", [Message("user", "b")]
+    )
+    plain, tuned = (json.loads(c.content) for c in calls)
+    assert "reasoning_effort" not in plain and "max_tokens" not in plain  # local servers may reject them
+    assert (tuned["reasoning_effort"], tuned["max_tokens"]) == ("low", 2500)
 
 
 def test_openai_compatible_retries_overload_then_gives_up(monkeypatch):

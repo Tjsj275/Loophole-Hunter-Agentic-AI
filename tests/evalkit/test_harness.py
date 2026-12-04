@@ -73,6 +73,7 @@ def test_a_wrong_plan_is_caught(world_files):
 
     (outcome,) = run_all([SCENARIOS["SC-07"]], confused, world_files.db)
     assert outcome.checks["intent"] is False and outcome.status == "NEEDS_CLARIFICATION"
+    assert outcome.notes == ["What do you mean?"]  # the report shows why
 
 
 def test_a_crashing_agent_is_a_result_not_a_crash(world_files):

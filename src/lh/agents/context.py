@@ -44,7 +44,12 @@ def make_brief(
     world = Path(world_dir or get_settings().world_dir)
     library = library or load_library(world)
     spec = DOMAINS[domain]
-    parts = ["## Policies (quote them by reference, e.g. RP3§4.2)"]
+    now = get_settings().world_now
+    parts = [
+        f"## Today\nIt is {now:%d %B %Y, %H:%M} (India time) in the company and in the sandbox, whatever "
+        "your own calendar says. Order, refund and approval dates are relative to this moment.",
+        "## Policies (quote them by reference, e.g. RP3§4.2)",
+    ]
     for passage in library.passages:
         if passage.document.doc_id in spec["documents"]:
             parts.append(f"[{passage.ref}] {passage.text}")

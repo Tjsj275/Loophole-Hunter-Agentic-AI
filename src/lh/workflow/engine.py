@@ -146,13 +146,14 @@ class Workflow:
 
     def _advance(self, run: Run) -> Run:
         while run.status == RunStatus.RUNNING and run.waiting_for is None:
-            step = getattr(self, f"_{run.step}")
+            step, self._meter = getattr(self, f"_{run.step}"), Meter()
             try:
                 step(run)
             except LLMError as exc:  # the model failed for good: finish what is safe, execute nothing
                 run.status = RunStatus.PARTIAL
                 run.notes.append(f"{run.step} incomplete: {exc}")
                 self.audit.record("step_incomplete", "agent", run=run.run_id, step=run.step, error=str(exc))
+            self._count(run, self._meter)  # calls made by a failed step are paid for too
             self._save(run)
         return run
 
@@ -166,10 +167,9 @@ class Workflow:
     # ------------------------------------------------------------------ steps
 
     def _plan(self, run: Run) -> None:
-        meter = Meter()
-        plan = plan_request(run.request, self.llm, self.production, meter)
+        meter = self._meter
+        plan = plan_request(run.request, self.llm, self.production, meter, self.graph.library)
         run.data["plan"] = plan.model_dump(mode="json")
-        self._count(run, meter)
         if plan.status == "NEEDS_CLARIFICATION":
             run.status, run.notes = RunStatus.NEEDS_CLARIFICATION, [plan.message]
         elif plan.status == "ABSTAINED":
@@ -201,7 +201,7 @@ class Workflow:
         raise AssertionError("waits for a person")
 
     def _attack(self, run: Run) -> None:
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         with tempfile.TemporaryDirectory() as folder:
             target = apply_changes(self.production, parse_changes(plan["proposed"]), Path(folder) / "target")
             brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
@@ -213,22 +213,46 @@ class Workflow:
             "findings": [f.scenario.model_dump(mode="json") for f in report.findings],
         }
         self._remember(run, plan["domain"], run.data["attack"]["findings"])
-        self._count(run, meter)
         self._next(run)
-        if plan["intent"] == "confirm_report":
-            run.data["verdict"] = "CONFIRMED" if report.findings else "NOT_REPRODUCED"
-        if not report.findings:
-            run.status = RunStatus.COMPLETED
+        if report.stopped:
+            run.notes.append(f"the attack stopped early ({report.stopped}); its findings so far are kept")
+        relevant = report.findings
+        if plan["intent"] == "confirm_report":  # only the reported behaviour can confirm the report
+            rules = set(plan.get("rules") or ())
+            relevant = [
+                f
+                for f in report.findings
+                if not rules or rules & {v.invariant for v in f.result.new_violations}
+            ]
+            run.data["verdict"] = "CONFIRMED" if relevant else "NOT_REPRODUCED"
+            others = sorted(
+                {v.invariant for f in report.findings if f not in relevant for v in f.result.new_violations}
+            )
+            if others and not relevant:
+                run.notes.append(
+                    f"not what was reported, but other attacks broke {', '.join(others)}: audit recommended"
+                )
+        if not relevant and report.stopped:  # a failed search proves nothing either way
+            run.data.pop("verdict", None)
+            run.status, run.step = RunStatus.PARTIAL, "done"
+            run.notes.append(
+                f"inconclusive: nothing reproduced in {len(report.attempts)} attempts before it stopped"
+            )
+        elif not relevant:
+            run.status, run.step = RunStatus.COMPLETED, "done"
             tried = [
                 s.title or f"scenario {n}" for n, s in enumerate((a.scenario for a in report.attempts), 1)
             ]
-            run.notes.append(
-                f"no rule could be broken in {len(report.attempts)} attempts: {', '.join(tried)}"
+            outcome = (
+                "the reported behaviour could not be reproduced"
+                if report.findings
+                else "no rule could be broken"
             )
+            run.notes.append(f"{outcome} in {len(report.attempts)} attempts: {', '.join(tried)}")
 
     def _evaluate(self, run: Run) -> None:
         """SC-04: test the person's own fix exactly as proposed, then still look for the best fix."""
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         proposed = parse_changes(plan["proposed"])
         findings = self._findings(run, proposed)
         with tempfile.TemporaryDirectory() as folder:
@@ -248,15 +272,16 @@ class Workflow:
             "gates": [asdict(r) for r in report.results],
             "honest_refused": len(report.replay.of("legit_blocked")) if report.replay else 0,
         }
-        self._count(run, meter)
         self._next(run)
 
     def _exposure(self, run: Run) -> None:
         plan = run.data["plan"]
         start, end = (date.fromisoformat(d) for d in plan["period"])
-        with Sandbox(self.db_path, self.production) as box:
-            report = exposure(box.conn, start, end, plan["categories"] or None)
-        run.data["exposure"] = _plain(report)
+        with Sandbox(self.db_path, self.production) as box:  # every kind, whatever words the request used:
+            report = exposure(box.conn, start, end)  # reading is cheap, and hidden abuse is not
+        run.data["exposure"] = _plain(report) | {"asked": plan["categories"]}
+        if plan["categories"]:
+            run.notes.append(f"asked about {', '.join(plan['categories'])}; every kind was checked")
         run.notes += report.summary()
         run.notes.append(
             "Recovering money or contacting customers is a decision for people (BLOCKED for the agent)."
@@ -279,7 +304,7 @@ class Workflow:
             run.status, run.step = RunStatus.COMPLETED, "done"
 
     def _conformance(self, run: Run) -> None:
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         clauses, flags = conformance(
             plan["subject"],
             plan["domain"] or "refund",
@@ -291,11 +316,10 @@ class Workflow:
         )
         run.data["conformance"] = _plain(clauses)
         run.data["security_findings"] = flags
-        self._count(run, meter)
         run.status, run.step = RunStatus.COMPLETED, "done"
 
     def _retest(self, run: Run) -> None:
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         changes = parse_changes(plan["proposed"])
         with self._db() as db:
             known = [
@@ -324,7 +348,8 @@ class Workflow:
             "mentioned_in": records,
         }
         self._remember(run, plan["domain"], run.data["retest"]["new_findings"])
-        self._count(run, meter)
+        if report.stopped:
+            run.notes.append(f"the search for new attacks stopped early ({report.stopped})")
         run.step = "done"
         if reopened or report.findings:
             revert = [
@@ -344,7 +369,7 @@ class Workflow:
 
     def _revise(self, run: Run) -> None:
         """SC-11a: the approver asked for a modification; apply exactly that, test everything again."""
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         proposed = parse_changes(plan["proposed"])
         findings = self._findings(run, proposed)
         current = json.dumps(run.data["defense"]["patch"])
@@ -363,11 +388,10 @@ class Workflow:
         failed = [f"{r.gate}: {r.summary}" for r in report.results if not r.passed]
         if failed:
             run.notes.append(f"revision {run.data['revision']} reopens risk: " + "; ".join(failed))
-        self._count(run, meter)
         run.step = "package"
 
     def _defend(self, run: Run) -> None:
-        plan, meter = run.data["plan"], Meter()
+        plan, meter = run.data["plan"], self._meter
         proposed = parse_changes(plan["proposed"])
         findings = self._findings(run, proposed)
         with tempfile.TemporaryDirectory() as folder:
@@ -382,7 +406,6 @@ class Workflow:
             "patch": [c.model_dump(mode="json", by_alias=True) for c in best.proposal.changes],
             "gates": [asdict(r) for r in best.report.results],
         }
-        self._count(run, meter)
         self._next(run)
         if result.status != "PASSED":
             run.status = RunStatus.PARTIAL
