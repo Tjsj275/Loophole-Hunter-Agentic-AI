@@ -11,6 +11,7 @@ from pathlib import Path
 from lh.core.settings import get_settings
 from lh.knowledge.documents import Library, load_library
 from lh.sandbox import invariants
+from lh.sandbox.sandbox import load_enterprise
 
 DOMAINS = {
     "refund": {
@@ -40,7 +41,11 @@ def make_brief(
     approved: tuple[str, ...] | None = None,
     library: Library | None = None,
     world_dir: Path | None = None,
+    tables: bool = True,
+    templates: bool = False,
 ) -> Brief:
+    """`tables`: the database layout (for agents that query data); `templates`: the rule engine's
+    templates with their exact parameters (for agents that write rules)."""
     world = Path(world_dir or get_settings().world_dir)
     library = library or load_library(world)
     spec = DOMAINS[domain]
@@ -58,8 +63,23 @@ def make_brief(
     chosen = [i for i in spec["invariants"] if approved is None or i in approved]
     parts.append("## Business rules that must hold (approved invariants)")
     parts += [f"{i}: {invariants.INVARIANTS[i].statement}" for i in chosen]
-    schema = (world / "enterprise_repo" / "services" / "schema.sql").read_text(encoding="utf-8")
-    tables = [t for t in re.split(r"\n(?=CREATE TABLE )", schema) if t.startswith("CREATE TABLE")]
-    parts.append("## Database tables you may query (read-only)")
-    parts += [t.split(") STRICT;")[0] + ")" for t in tables if t.split()[2] in spec["tables"]]
+    if templates:
+        parts.append(template_guide(domain, world))
+    if tables:
+        schema = (world / "enterprise_repo" / "services" / "schema.sql").read_text(encoding="utf-8")
+        found = [t for t in re.split(r"\n(?=CREATE TABLE )", schema) if t.startswith("CREATE TABLE")]
+        parts.append("## Database tables you may query (read-only)")
+        parts += [t.split(") STRICT;")[0] + ")" for t in found if t.split()[2] in spec["tables"]]
     return Brief(domain, "\n\n".join(parts))
+
+
+def template_guide(domain: str, world_dir: Path) -> str:
+    """The rule templates of Voltaro's rule engine, read from the engine itself so they never drift."""
+    engine = load_enterprise(Path(world_dir) / "enterprise_repo").rule_engine
+    points = ("refund_request",) if domain == "refund" else ("po_create", "po_approve", "invoice")
+    lines = ["## Rule templates (params must be exactly these: every required one, no others)"]
+    for name, spec in sorted(engine.TEMPLATES.items()):
+        if spec.point in points:
+            optional = f"; optional: {', '.join(sorted(spec.optional))}" if spec.optional else ""
+            lines.append(f"- {name}: required: {', '.join(sorted(spec.required)) or 'none'}{optional}")
+    return "\n".join(lines)

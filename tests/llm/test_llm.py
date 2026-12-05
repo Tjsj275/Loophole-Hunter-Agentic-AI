@@ -156,6 +156,20 @@ def test_a_run_can_be_recorded_and_replayed(tmp_path):
         replay.complete("s", [Message("user", "never asked")])
 
 
+def test_the_cache_asks_the_model_only_new_questions(tmp_path):
+    from lh.llm.client import CachedLLM
+
+    path = tmp_path / "run.jsonl"
+    RecordingLLM(MockLLM(["old answer"]), path).complete("s", [Message("user", "a")])
+    model = MockLLM(["new answer"])
+    cache = CachedLLM(model, path)
+    old = cache.complete("s", [Message("user", "a")])
+    new = cache.complete("s", [Message("user", "b")])
+    assert (old.text, old.input_tokens, new.text) == ("old answer", 0, "new answer")  # a hit costs nothing
+    assert len(model.seen) == 1 and cache.complete("s", [Message("user", "b")]).text == "new answer"
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2  # the new answer was recorded
+
+
 def test_openai_compatible_does_not_retry_a_bad_request():
     transport, calls = server((400, {"error": "bad"}))
     with pytest.raises(LLMError, match="HTTP 400") as caught:

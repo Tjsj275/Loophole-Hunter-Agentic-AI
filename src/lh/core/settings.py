@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     llm_requests_per_minute: int = 0  # free tiers allow about 30; 0 = no limit
     llm_record: Path | None = None  # save every model answer to this file ...
     llm_replay: Path | None = None  # ... or answer from such a file instead of calling a model
+    llm_cache: bool = False  # with llm_record: reuse recorded answers, ask the model only new questions
 
     # --- Synthetic world (values fixed by docs/WORLD_SPEC.md §1) ---
     world_seed: int = 20261120

@@ -138,7 +138,24 @@ def test_a_rejected_patch_is_improved_using_the_gate_report(world):
     result = defend(llm, make_brief("refund", s1), findings, PATCHES["CHG-LIMIT"], db, fuzz_scenarios=40)
     assert result.status == "PASSED" and len(result.attempts) == 2
     feedback = llm.seen[1][1][-1].content
-    assert '"gate": "legitimate"' in feedback and "honest cases are newly refused" in feedback
+    assert "### Attempt 1: passed applies" in feedback and "- failed legitimate:" in feedback
+    assert "honest cases are newly refused (e.g. LR-" in feedback and "ORIGINAL configuration" in feedback
+
+
+def test_a_patch_that_cannot_be_applied_costs_no_attempt(world):  # seen with a real model
+    db, s1, _, exploits = world
+    findings = attack(MockLLM([round_(exploits["XL-1"], exploits["XL-2"], exploits["XL-3"], done=True)]),
+                      make_brief("refund", s1), s1, db).findings  # fmt: skip
+    malformed = json.loads(proposal(REFERENCE))
+    malformed["changes"][0]["rule"]["params"].pop("channels")  # the mistake the real model made
+    llm = MockLLM([json.dumps(malformed), proposal(REFERENCE)])
+    brief = make_brief("refund", s1, tables=False, templates=True)
+    result = defend(llm, brief, findings, PATCHES["CHG-LIMIT"], db, attempts=1, fuzz_scenarios=40)
+    assert result.status == "PASSED" and len(result.attempts) == 2  # one real attempt, one free retry
+    prompt = llm.seen[1][1][0].content
+    assert "missing params ['channels']" in prompt and "CREATE TABLE" not in prompt
+    assert "- cumulative_cap: required: channels, max_total, on_exceed; optional: applies_to" in prompt
+    assert "### Breaks INV-R1" in prompt and "  1. create_customer ref=" in prompt  # compact attacks
 
 
 def test_no_safe_patch_is_an_honest_answer(world):  # failure profile F5

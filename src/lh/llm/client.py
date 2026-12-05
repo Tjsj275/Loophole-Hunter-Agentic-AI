@@ -12,7 +12,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -267,6 +267,22 @@ class ReplayLLM:
         return reply
 
 
+class CachedLLM(RecordingLLM):
+    """Answers a question from the recording if it was asked before, otherwise asks the model and
+    records it. For development: only new questions spend quota. Not for measuring variance."""
+
+    def __init__(self, inner: LLM, path: Path):
+        super().__init__(inner, path)
+        self.known = ReplayLLM(self.path).answers if self.path.exists() else {}
+
+    def complete(self, system: str, messages: Sequence[Message]) -> Reply:
+        key = _key(system, messages)
+        if key in self.known:  # free: nothing was sent, so nothing is counted
+            return replace(self.known[key], input_tokens=0, output_tokens=0, seconds=0.0, cost_usd=0.0)
+        self.known[key] = reply = super().complete(system, messages)
+        return reply
+
+
 def make_llm(settings: Settings | None = None) -> LLM:
     settings = settings or get_settings()
     if settings.llm_replay:
@@ -277,4 +293,6 @@ def make_llm(settings: Settings | None = None) -> LLM:
         llm = AnthropicLLM(settings)
     else:
         return MockLLM(lambda system, messages: '{"note": "mock provider: configure LH_LLM_PROVIDER"}')
-    return RecordingLLM(llm, settings.llm_record) if settings.llm_record else llm
+    if settings.llm_record:
+        return (CachedLLM if settings.llm_cache else RecordingLLM)(llm, settings.llm_record)
+    return llm

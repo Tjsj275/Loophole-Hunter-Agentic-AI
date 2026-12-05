@@ -257,7 +257,8 @@ class Workflow:
         findings = self._findings(run, proposed)
         with tempfile.TemporaryDirectory() as folder:
             target = apply_changes(self.production, proposed, Path(folder) / "target")
-            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library,
+                               tables=False, templates=True)  # fmt: skip
         prompt = f"{brief.text}\n\n## The proposed fix\n{plan['focus']}"
         their = ask(self.llm, TRANSLATE, prompt, PatchProposal, meter)
         inputs = GateInputs(tuple(their.changes), tuple(f.scenario for f in findings), proposed,
@@ -396,7 +397,8 @@ class Workflow:
         findings = self._findings(run, proposed)
         with tempfile.TemporaryDirectory() as folder:
             target = apply_changes(self.production, proposed, Path(folder) / "target")
-            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library)
+            brief = make_brief(plan["domain"], target, tuple(run.data["approved"]), self.graph.library,
+                               tables=False, templates=True)  # fmt: skip
         result = defend(self.llm, brief, findings, proposed, self.db_path, tuple(run.data["approved"]),
                         meter=meter, fuzz_scenarios=self.fuzz_scenarios)  # fmt: skip
         best = result.best
