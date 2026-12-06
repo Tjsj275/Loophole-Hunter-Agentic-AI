@@ -88,7 +88,8 @@ class LLM(Protocol):
 class MockLLM:
     """Answers from a script: a list of texts (used in order) or a function of the conversation."""
 
-    def __init__(self, script: Sequence[str] | Callable[[str, Sequence[Message]], str]):
+    def __init__(self, script: Sequence[str] | Callable[[str, Sequence[Message]], str], model: str = "mock"):
+        self.model = model
         self.script = script if callable(script) else list(script)
         self.seen: list[tuple[str, tuple[Message, ...]]] = []
 
@@ -101,7 +102,7 @@ class MockLLM:
         else:
             raise LLMError("the mock has no answers left")
         tokens = (sum(len(m.content) for m in messages) + len(system)) // 4
-        return Reply(text, "mock", tokens, len(text) // 4, 0.0, 0.0)
+        return Reply(text, self.model, tokens, len(text) // 4, 0.0, 0.0)
 
 
 class OpenAICompatLLM:
@@ -256,9 +257,12 @@ class RecordingLLM:
 class ReplayLLM:
     """Answers from a recording; a question that was never recorded is an error, not a guess."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, model: str = ""):
+        """`model` keeps only that model's answers (a recording may hold several models)."""
         lines = Path(path).read_text(encoding="utf-8").splitlines()
-        self.answers = {r["key"]: Reply(**r["reply"]) for r in map(json.loads, lines) if r}
+        replies = ((r["key"], Reply(**r["reply"])) for r in map(json.loads, lines) if r)
+        wanted = _model_name(model)
+        self.answers = {k: r for k, r in replies if not wanted or _model_name(r.model) == wanted}
 
     def complete(self, system: str, messages: Sequence[Message]) -> Reply:
         reply = self.answers.get(_key(system, messages))
@@ -273,7 +277,9 @@ class CachedLLM(RecordingLLM):
 
     def __init__(self, inner: LLM, path: Path):
         super().__init__(inner, path)
-        self.known = ReplayLLM(self.path).answers if self.path.exists() else {}
+        # only this model's own answers: another model's would silently corrupt a comparison
+        model = getattr(inner, "model", "")
+        self.known = ReplayLLM(self.path, model).answers if self.path.exists() else {}
 
     def complete(self, system: str, messages: Sequence[Message]) -> Reply:
         key = _key(system, messages)
@@ -281,6 +287,10 @@ class CachedLLM(RecordingLLM):
             return replace(self.known[key], input_tokens=0, output_tokens=0, seconds=0.0, cost_usd=0.0)
         self.known[key] = reply = super().complete(system, messages)
         return reply
+
+
+def _model_name(name: str) -> str:
+    return name.lower().removeprefix("models/")
 
 
 def make_llm(settings: Settings | None = None) -> LLM:

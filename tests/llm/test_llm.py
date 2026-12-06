@@ -170,6 +170,29 @@ def test_the_cache_asks_the_model_only_new_questions(tmp_path):
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2  # the new answer was recorded
 
 
+def test_the_cache_never_answers_with_another_models_words(tmp_path):
+    from lh.llm.client import CachedLLM
+
+    path = tmp_path / "run.jsonl"
+    RecordingLLM(MockLLM(["mock's answer"]), path).complete("s", [Message("user", "a")])  # model "mock"
+    other = MockLLM(["the other model's answer"], model="gemini-x")
+    assert CachedLLM(other, path).complete("s", [Message("user", "a")]).text == "the other model's answer"
+    same = MockLLM(["never asked"], model="models/MOCK")  # the same model, however the provider spells it
+    assert CachedLLM(same, path).complete("s", [Message("user", "a")]).text == "mock's answer"
+
+
+def test_an_env_file_replaces_dot_env(tmp_path):
+    from lh.core.settings import get_settings, use_env_file
+
+    file = tmp_path / ".env.other"
+    file.write_text("LH_LLM_PROVIDER=openai_compat\nLH_LLM_BASE_URL=http://x/v1\nLH_LLM_MODEL=other\n")
+    use_env_file(file)
+    settings = get_settings()
+    assert (settings.llm_model, settings.llm_max_output_tokens) == ("other", None)  # nothing leaks in
+    with pytest.raises(FileNotFoundError):
+        use_env_file(tmp_path / "missing")
+
+
 def test_openai_compatible_does_not_retry_a_bad_request():
     transport, calls = server((400, {"error": "bad"}))
     with pytest.raises(LLMError, match="HTTP 400") as caught:

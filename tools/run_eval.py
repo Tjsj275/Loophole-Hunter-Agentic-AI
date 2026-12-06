@@ -18,7 +18,7 @@ from evalkit import ground_truth as gt
 from evalkit.harness import load_scenarios, random_attacker_recall, run_all, summary, write_report
 from evalkit.reference_agent import reference_llm
 
-from lh.core.settings import PROJECT_ROOT, get_settings
+from lh.core.settings import PROJECT_ROOT, get_settings, use_env_file
 from lh.llm.client import make_llm
 
 
@@ -29,7 +29,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--fuzz", type=int, default=200, help="random attacks per gate run")
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--env-file", type=Path, help="model settings to use instead of .env")
     args = parser.parse_args(argv)
+    if args.env_file:
+        use_env_file(args.env_file)
 
     db_path = get_settings().enterprise_db
     if args.agent == "reference":
@@ -44,9 +47,11 @@ def main(argv: list[str] | None = None) -> int:
             return make_llm()
 
     scenarios = load_scenarios(args.scenarios.split(",") if args.scenarios else None)
-    print(f"running {len(scenarios)} scenarios x {args.repeats} with the {args.agent} agent ...", flush=True)
+    who = get_settings().llm_model if args.agent == "llm" else "reference"
+    print(f"running {len(scenarios)} scenarios x {args.repeats} with {who} ...", flush=True)
     outcomes = run_all(scenarios, agent, db_path, args.repeats, args.fuzz)
-    extra = {"E3_random_attacker": random_attacker_recall(db_path)}
+    model = get_settings().llm_model if args.agent == "llm" else "reference (answer key)"
+    extra = {"model": model, "E3_random_attacker": random_attacker_recall(db_path)}
     folder = args.out or PROJECT_ROOT / "eval" / "results" / datetime.now().strftime("%Y%m%d-%H%M%S")
     report = write_report(outcomes, extra, folder)
     for key, value in summary(outcomes).items():

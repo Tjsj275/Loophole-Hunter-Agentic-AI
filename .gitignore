@@ -10,8 +10,9 @@ build/
 dist/
 agentenv/
 
-# Secrets: API keys live only in .env, never in git
+# Secrets: API keys live only in .env files, never in git
 .env
+.env.*
 
 # Generated data: rebuilt from the seed by the world generator
 world/data/*.db

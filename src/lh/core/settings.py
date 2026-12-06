@@ -87,3 +87,12 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return the process-wide settings (read once, then cached)."""
     return Settings()
+
+
+def use_env_file(path: Path) -> None:
+    """Read settings from this file instead of .env (one file per model: nothing leaks between them)."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"no settings file {path}")
+    Settings.model_config["env_file"] = path
+    get_settings.cache_clear()
