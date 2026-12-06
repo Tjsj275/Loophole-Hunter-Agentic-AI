@@ -156,6 +156,22 @@ def test_a_patch_that_cannot_be_applied_costs_no_attempt(world):  # seen with a 
     assert "missing params ['channels']" in prompt and "CREATE TABLE" not in prompt
     assert "- cumulative_cap: required: channels, max_total, on_exceed; optional: applies_to" in prompt
     assert "### Breaks INV-R1" in prompt and "  1. create_customer ref=" in prompt  # compact attacks
+    assert "(self-service, by the customer)" in prompt and "-> PAID" in prompt  # what really happened
+    assert not any(f.scenario.title in prompt for f in findings)  # the attacker's claims stay out
+
+
+def test_repeating_the_business_change_inside_the_patch_is_harmless(world):  # seen with a real model
+    db, s1, _, exploits = world
+    findings = attack(
+        MockLLM([round_(exploits["XL-1"], done=True)]), make_brief("refund", s1), s1, db
+    ).findings
+    llm = MockLLM([proposal([*PATCHES["CHG-LIMIT"], *REFERENCE])])
+    result = defend(llm, make_brief("refund", s1), findings, PATCHES["CHG-LIMIT"], db, fuzz_scenarios=40)
+    assert result.status == "PASSED" and len(result.attempts) == 1
+    assert [c.model_dump(by_alias=True) for c in result.attempts[0].proposal.changes] == [
+        c.model_dump(by_alias=True) for c in REFERENCE
+    ]  # the repeat was dropped, nothing else
+    assert "already applied under your patch: do not repeat it" in llm.seen[0][1][0].content
 
 
 def test_no_safe_patch_is_an_honest_answer(world):  # failure profile F5

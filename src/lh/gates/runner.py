@@ -83,9 +83,24 @@ def run_gates(inputs: GateInputs, db_path: Path | None = None, config_dir: Path 
                 regression,
                 _fuzz(box, inputs, _domains(everything)),
                 _legitimate(box, db_path, target, candidate, _domains(everything)),
-                _replay(replayed),
+                _replay(replayed, box.conn),
             )
         return GateReport(fingerprint(everything), results, stale, replayed)
+
+
+def _facts(conn, record: str) -> str:
+    """What a historical refund was, so a reader (or a model) can see why its outcome matters."""
+    if conn is None or not record.startswith("RF-"):
+        return ""
+    sql = (
+        "SELECT r.amount_paise, r.channel, o.placed_at FROM refunds r JOIN orders o USING (order_id) "
+        "WHERE r.refund_id = ?"
+    )
+    row = conn.execute(sql, (record,)).fetchone()
+    if row is None:
+        return ""
+    amount, channel, placed = row
+    return f" (₹{amount / 100:,.2f} {channel} refund, order placed {str(placed)[:10]})"
 
 
 def _domains(changes: Iterable[Change]) -> tuple[str, ...]:
@@ -161,9 +176,10 @@ def _legitimate(box: Sandbox, db_path, target: Path, candidate: Path, domains) -
     return _result("legitimate", blocked, good, f"{len(blocked)} honest cases are newly refused")
 
 
-def _replay(result: ReplayResult) -> GateResult:
+def _replay(result: ReplayResult, conn=None) -> GateResult:
     problems = [
-        f"{flip.record}: {flip.was} -> {flip.now} ({flip.verdict})"
+        f"{flip.record}{_facts(conn, flip.record)}: {flip.was} -> {flip.now} ({flip.verdict}"
+        + (f", breaks {', '.join(flip.invariants)})" if flip.invariants else ")")
         for flip in (*result.of("legit_blocked"), *result.of("violating"))
     ]
     problems += [f"new breach: {v.invariant} {v.subject}" for v in result.new_violations]

@@ -48,6 +48,8 @@ def test_flagship_change_with_reference_patches_passes(world_files, exploits):  
 def test_the_change_without_patches_fails(world_files, exploits):
     report = gates(world_files, exploits, (), "S1", PATCHES["CHG-LIMIT"])
     assert failed(report) == {"exploits", "fuzz", "replay"}
+    example = report["replay"].details[0]  # facts a reader can reason from, not just a refund id
+    assert " refund, order placed 2026-" in example and "(violating, breaks INV-R" in example
 
 
 def test_reference_patches_pass_on_todays_production(world_files, exploits):  # SC-02

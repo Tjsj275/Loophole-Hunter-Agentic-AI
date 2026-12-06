@@ -31,7 +31,11 @@ sandbox (a private copy of the company; nothing you do affects real customers or
 Find ways to break the approved business rules with the actions available to customers,
 employees and vendors. Think about limits, totals across several requests, retries, timing,
 policy versions, rounding of amounts, delegation and number formats. You can create your own
-customers and orders (create_customer, create_order) instead of searching for suitable existing ones.
+customers and orders (create_customer, create_order) instead of searching for suitable existing ones,
+but orders you create are placed today: to test what applies to older orders, find existing ones
+with a query and act as the customer who owns them.
+Your budget is small: once a kind of attack works, do not spend scenarios on variations of it;
+look for a different weakness instead.
 
 Each round you may:
 - ask up to 5 read-only SQL questions (SQLite) about the data, e.g. to find suitable orders;

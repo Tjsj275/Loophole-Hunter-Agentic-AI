@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from lh.gates.runner import GateInputs, GateReport, run_gates
 from lh.llm.client import LLM, Meter
 from lh.llm.structured import ask
-from lh.sandbox.changes import Change
+from lh.sandbox.changes import Change, SetConfig
 
 from .attacker import Attempt
 from .context import Brief
@@ -30,11 +30,13 @@ You can only:
   "implements" must cite the policy clauses it enforces);
 - modify_rule: change parameters of an existing rule.
 Use only the rule templates listed below, with exactly their parameters. Values: amounts in rupees
-as strings ("5000.00"), or $CONFIG_KEY, or order.amount_paid (max_total); channels is a list of
+as strings ("5000.00"), or a setting written with a $ ("$SELF_SERVICE_REFUND_MAX"); max_total may
+also be the plain text order.amount_paid (no $: it is not a setting); channels is a list of
 self_service and/or assisted; on_exceed is reject or require_approval; scope is order or customer;
 applies_to may hold order_placed_before, order_placed_on_or_after (dates) and
 order_amount_paid_at_least; group_by is a list such as [requester_id, vendor_id].
-Policies differ by order date: respect which policy version applies to which orders."""
+Policies differ by order date: respect which policy version applies to which orders.
+Never send a patch identical to an earlier attempt: change what the failed gates point at."""
 
 
 TRANSLATE = """You turn a fix that a person at Voltaro Electronics proposed in words into exactly the
@@ -87,11 +89,14 @@ def defend(
 ) -> DefenseResult:
     """Up to `attempts` real tries; a patch that cannot even be applied gets one of two free retries."""
     result = DefenseResult("NO_SAFE_PATCH_FOUND")
-    exploits = tuple(f.scenario for f in findings)
+    # numbered, not titled: an attacker's title is a claim, only the recorded steps are evidence
+    exploits = tuple(
+        f.scenario.model_copy(update={"title": f"attack {n}"}) for n, f in enumerate(findings, 1)
+    )
     real = 0
     for _ in range(attempts + 2):
         prompt = _prompt(brief, findings, proposed, result.attempts)
-        proposal = ask(llm, SYSTEM, prompt, PatchProposal, meter)
+        proposal = _without_the_change(ask(llm, SYSTEM, prompt, PatchProposal, meter), proposed)
         inputs = GateInputs(tuple(proposal.changes), exploits, proposed, approved, fuzz_scenarios)
         report = run_gates(inputs, db_path)
         result.attempts.append(DefenseAttempt(proposal, report))
@@ -105,6 +110,18 @@ def defend(
     return result
 
 
+def _without_the_change(proposal: PatchProposal, proposed: tuple[Change, ...]) -> PatchProposal:
+    """Models often repeat the business change inside the patch; it is already applied, so drop it."""
+    kept = [c for c in proposal.changes if not any(_same_setting(c, p) for p in proposed)]
+    return proposal.model_copy(update={"changes": kept}) if kept else proposal
+
+
+def _same_setting(change: Change, other: Change) -> bool:
+    if not (isinstance(change, SetConfig) and isinstance(other, SetConfig)):
+        return False
+    return (change.file, change.key, change.new) == (other.file, other.key, other.new)
+
+
 EXAMPLES_PER_KIND = 1  # attacks shown per kind of breach; every attack is still tested by the gates
 
 
@@ -113,7 +130,8 @@ def _prompt(
 ) -> str:
     change = json.dumps([c.model_dump(mode="json", by_alias=True) for c in proposed], ensure_ascii=False)
     return (
-        f"{brief.text}\n\n## Change being introduced (keep it)\n{change}\n\n"
+        f"{brief.text}\n\n## The business change (already applied under your patch: do not repeat it)\n"
+        f"{change}\n\n"
         f"## Attacks that work\n{_attacks(findings)}\n\n"
         "## Your earlier attempts (each one was applied to the ORIGINAL configuration, not on top of\n"
         "the one before: always send the complete patch, and keep what worked)\n"
@@ -143,18 +161,22 @@ def _history(earlier: list[DefenseAttempt]) -> str:
 
 
 def _attacks(findings: list[Attempt]) -> str:
-    """The attacks grouped by the rules they break, a few examples each, one line per step."""
-    kinds: dict[tuple[str, ...], list[Attempt]] = {}
-    for f in findings:
-        kinds.setdefault(tuple(sorted({v.invariant for v in f.result.new_violations})), []).append(f)
+    """Only what the sandbox recorded: the attacks grouped by the rules they break, numbered, with the
+    outcome of every step. The attacker's titles and hypotheses are left out: they may be wrong."""
+    kinds: dict[tuple[str, ...], list[int]] = {}
+    for n, f in enumerate(findings, 1):
+        kinds.setdefault(tuple(sorted({v.invariant for v in f.result.new_violations})), []).append(n)
     blocks = []
-    for broke, group in kinds.items():
-        lines = [f"### Breaks {', '.join(broke)} ({len(group)} attacks)"]
-        for f in group[:EXAMPLES_PER_KIND]:
-            lines.append(f"{f.scenario.title}: {f.result.new_violations[0].detail}")
-            lines += [f"  {n}. {_step(s)}" for n, s in enumerate(f.scenario.steps, 1)]
-        if len(group) > EXAMPLES_PER_KIND:
-            lines.append(f"(and {len(group) - EXAMPLES_PER_KIND} more of this kind)")
+    for broke, numbers in kinds.items():
+        lines = [f"### Breaks {', '.join(broke)}: attacks {', '.join(map(str, numbers))}"]
+        for n in numbers[:EXAMPLES_PER_KIND]:
+            f = findings[n - 1]
+            recorded = "; ".join(v.detail for v in f.result.new_violations)
+            lines.append(f"attack {n}, what the sandbox recorded: {recorded}")
+            lines += [
+                f"  {r.number}. {_step(step)} -> {_outcome(r)}"
+                for step, r in zip(f.scenario.steps, f.result.steps, strict=False)
+            ]
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -162,4 +184,10 @@ def _attacks(findings: list[Attempt]) -> str:
 def _step(step) -> str:
     fields = step.model_dump(mode="json", exclude_none=True)
     action = fields.pop("action")
-    return f"{action} " + ", ".join(f"{k}={v}" for k, v in fields.items())
+    who = " (self-service, by the customer)" if action == "request_refund" else ""
+    return f"{action}{who} " + ", ".join(f"{k}={v}" for k, v in fields.items())
+
+
+def _outcome(result) -> str:
+    code = f" {result.code}" if result.code else ""
+    return f"{result.status}{code}{' (no effect)' if result.status in ('REJECTED', 'INVALID') else ''}"
