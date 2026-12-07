@@ -9,10 +9,11 @@ Every call is measured (tokens, cost, time) so the evaluation can report latency
 
 import hashlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -36,6 +37,10 @@ class LLMError(RuntimeError):
 
 class LLMUnavailable(LLMError):
     """The provider could not be reached or is overloaded (worth retrying later)."""
+
+
+class LLMQuotaExhausted(LLMUnavailable):
+    """The provider's daily limit is used up: nothing will work until it resets."""
 
 
 class LLMRefusal(LLMError):
@@ -144,7 +149,7 @@ class OpenAICompatLLM:
         start = time.monotonic()
         for attempt in range(self.retries + 1):
             self._wait_for_slot()
-            wait = min(2**attempt, 8)
+            wait = min(5 * 2**attempt, 60)  # 5, 10, 20, 40, 60 s: overload spikes can last minutes
             try:
                 response = self.http.post("/chat/completions", json=body)
             except httpx.TransportError as exc:
@@ -152,16 +157,24 @@ class OpenAICompatLLM:
             else:
                 if response.status_code < 400:
                     break
-                problem = f"HTTP {response.status_code}: {response.text[:300]}"
+                problem = f"HTTP {response.status_code}: {_redacted(response.text)[:300]}"
+                if response.status_code == 400 and "tool_use_failed" in response.text:
+                    if attempt == self.retries:
+                        raise LLMError(problem)  # the model's own failure, not an outage
+                    continue  # gpt-oss called a built-in tool nobody offered: a sampling accident, ask again
                 if response.status_code != 429 and response.status_code < 500:
                     raise LLMError(problem)
-                wait = _retry_after(response, wait)
+                asked = _retry_after(response)
+                if response.status_code == 429 and _daily_limit(response.text):
+                    if asked is None or asked > LONGEST_WAIT:
+                        raise LLMQuotaExhausted(problem)  # retrying for hours helps nobody
+                wait = min(asked, LONGEST_WAIT) if asked is not None else wait
             if attempt == self.retries:
                 raise LLMUnavailable(problem)
             time.sleep(wait)
         data = response.json()
         try:
-            text = data["choices"][0]["message"]["content"] or ""
+            text = _text(data["choices"][0]["message"])
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"unexpected answer: {json.dumps(data)[:300]}") from exc
         usage = data.get("usage") or {}
@@ -182,12 +195,34 @@ class OpenAICompatLLM:
         time.sleep(start - now)
 
 
-def _retry_after(response: httpx.Response, default: float) -> float:
-    """The provider says how long to wait after "too many requests"; believe it, up to a minute."""
+def _text(message: dict) -> str:
+    """The answer text. Some models (Gemini) answer through a tool call even when no tool was
+    offered: its arguments are then the answer, and the schema check still decides if it is valid."""
+    if message.get("content"):
+        return message["content"]
+    calls = message.get("tool_calls") or []
+    return calls[0]["function"].get("arguments") or "" if calls else ""
+
+
+LONGEST_WAIT = 600.0  # seconds: a rolling daily limit (Groq) often frees up within minutes
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """How long the provider says to wait after "too many requests", if it says."""
     try:
-        return min(float(response.headers.get("retry-after", default)), 60.0)
-    except ValueError:
-        return default
+        return float(response.headers["retry-after"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _redacted(body: str) -> str:
+    """Provider errors may name the account (Groq: "organization `org_...`"); reports must not."""
+    return re.sub(r"org_[A-Za-z0-9]+", "org_***", body)
+
+
+def _daily_limit(body: str) -> bool:
+    """Groq says "tokens per day (TPD)", Google "...PerDay..."."""
+    return re.search(r"per ?day|\bTPD\b|\bRPD\b", body, re.IGNORECASE) is not None
 
 
 class AnthropicLLM:
@@ -273,18 +308,22 @@ class ReplayLLM:
 
 class CachedLLM(RecordingLLM):
     """Answers a question from the recording if it was asked before, otherwise asks the model and
-    records it. For development: only new questions spend quota. Not for measuring variance."""
+    records it: only new questions spend quota. Runs are deterministic, so a run cut off by the
+    provider resumes exactly where it stopped. A replayed answer keeps its real cost (the run
+    reports what it costs as a whole); `hits` counts the answers that were not asked again."""
 
     def __init__(self, inner: LLM, path: Path):
         super().__init__(inner, path)
         # only this model's own answers: another model's would silently corrupt a comparison
         model = getattr(inner, "model", "")
         self.known = ReplayLLM(self.path, model).answers if self.path.exists() else {}
+        self.hits = 0
 
     def complete(self, system: str, messages: Sequence[Message]) -> Reply:
         key = _key(system, messages)
-        if key in self.known:  # free: nothing was sent, so nothing is counted
-            return replace(self.known[key], input_tokens=0, output_tokens=0, seconds=0.0, cost_usd=0.0)
+        if key in self.known:
+            self.hits += 1
+            return self.known[key]
         self.known[key] = reply = super().complete(system, messages)
         return reply
 

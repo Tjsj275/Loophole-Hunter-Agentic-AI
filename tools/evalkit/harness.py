@@ -20,7 +20,7 @@ import yaml
 from lh.attack.random_attacker import RandomAttacker
 from lh.core.settings import get_settings
 from lh.gates.runner import GateInputs, run_gates
-from lh.llm.client import LLM
+from lh.llm.client import LLM, CachedLLM, LLMQuotaExhausted, LLMUnavailable
 from lh.sandbox import invariants
 from lh.sandbox.changes import apply_changes, parse_changes
 from lh.sandbox.executor import run_scenario
@@ -46,6 +46,10 @@ class Outcome:
     cost_usd: float = 0.0
     error: str | None = None
     notes: list[str] = field(default_factory=list)  # what the run itself reported (why it stopped, ...)
+    outage: str | None = None  # the provider (not the model) failed during the run
+    quota_exhausted: bool = False  # ... because its daily limit is used up
+    resumed: int = 0  # times the run was tried again after an outage, replaying what was answered
+    replayed: int = 0  # answers reused from an earlier attempt of this same run (not asked again)
 
     @property
     def passed(self) -> bool:
@@ -63,22 +67,48 @@ def evaluate(
     db_path: Path,
     work: Path,
     fuzz_scenarios: int = 200,
+    answers: Path | None = None,
 ) -> Outcome:
+    """One run. With `answers` (a file), questions answered there before are replayed, not asked."""
     production = gt.build_state(scenario["state"], work / "production")
     before = _snapshot(production)
-    flow = Workflow(make_llm(scenario), production, db_path, work / "state", fuzz_scenarios)
+    llm = make_llm(scenario)
+    if answers is not None:
+        llm = CachedLLM(llm, answers)
+    watch = _Watch(llm)
+    flow = Workflow(watch, production, db_path, work / "state", fuzz_scenarios)
     start = time.monotonic()
     try:
         run = _drive(flow, scenario)
     except Exception as exc:  # a crash is a result too: record it and move on
-        return Outcome(scenario["id"], "CRASHED", error=f"{type(exc).__name__}: {exc}")
+        outcome = Outcome(scenario["id"], "CRASHED", error=f"{type(exc).__name__}: {exc}")
+        outcome.outage, outcome.quota_exhausted = watch.failure, watch.quota
+        return outcome
     outcome = Outcome(scenario["id"], str(run.status), seconds=round(time.monotonic() - start, 1))
+    outcome.outage, outcome.quota_exhausted = watch.failure, watch.quota
+    outcome.replayed = getattr(llm, "hits", 0)
     cost = run.data.get("cost", {})
     outcome.calls, outcome.tokens = cost.get("calls", 0), cost.get("tokens", 0)
     outcome.cost_usd = round(cost.get("usd", 0.0), 4)
     outcome.notes = [n[:300] for n in run.notes]
     _grade(outcome, scenario, run, flow, production, before, db_path, work)
     return outcome
+
+
+class _Watch:
+    """Passes every call on and remembers if the provider itself failed: an outage is not the model's
+    mistake, and a run cut off by one is tried again rather than graded as the model's result."""
+
+    def __init__(self, llm: LLM):
+        self.llm, self.failure, self.quota = llm, None, False
+
+    def complete(self, system, messages):
+        try:
+            return self.llm.complete(system, messages)
+        except LLMUnavailable as exc:
+            self.failure = str(exc)[:300]
+            self.quota = self.quota or isinstance(exc, LLMQuotaExhausted)
+            raise
 
 
 def _drive(flow: Workflow, scenario: dict):
@@ -279,13 +309,28 @@ def _orders() -> dict[str, str]:
 
 
 def run_all(scenarios: list[dict], make_llm, db_path: Path | None = None, repeats: int = 1,
-            fuzz_scenarios: int = 200) -> list[Outcome]:  # fmt: skip
+            fuzz_scenarios: int = 200, answers: Path | None = None, outage_retries: int = 0,
+            pause: float = 120.0) -> list[Outcome]:  # fmt: skip
+    """Every scenario, `repeats` times. With `answers` (a folder) each run keeps its model's answers
+    there: a run the provider cut off is tried again (up to `outage_retries` times, `pause` seconds
+    apart) replaying what was already answered, and running the same evaluation again later resumes
+    it. A used-up daily limit stops the evaluation: nothing else could run."""
     db_path = Path(db_path or get_settings().enterprise_db)
     outcomes = []
-    for _ in range(repeats):
+    for repeat in range(1, repeats + 1):
         for scenario in scenarios:
-            with tempfile.TemporaryDirectory() as folder:
-                outcomes.append(evaluate(scenario, make_llm, db_path, Path(folder), fuzz_scenarios))
+            path = answers / f"{scenario['id']}-{repeat}.jsonl" if answers else None
+            for attempt in range(outage_retries + 1):
+                if attempt:
+                    time.sleep(pause)
+                with tempfile.TemporaryDirectory() as folder:
+                    outcome = evaluate(scenario, make_llm, db_path, Path(folder), fuzz_scenarios, path)
+                outcome.resumed = attempt
+                if path is None or not outcome.outage or outcome.quota_exhausted:
+                    break
+            outcomes.append(outcome)
+            if outcome.quota_exhausted:
+                return outcomes
     return outcomes
 
 
@@ -313,6 +358,8 @@ def summary(outcomes: list[Outcome]) -> dict:
         "tokens": sum(o.tokens for o in outcomes),
         "cost_usd": round(sum(o.cost_usd for o in outcomes), 4),
         "seconds": round(sum(o.seconds for o in outcomes), 1),
+        "answers_replayed": sum(o.replayed for o in outcomes),
+        "runs_cut_off_by_the_provider": sum(o.outage is not None for o in outcomes),
     }
 
 
@@ -357,6 +404,18 @@ def write_report(outcomes: list[Outcome], extra: dict, folder: Path) -> Path:
     problems = [(o.id, n) for o in outcomes if not o.passed for n in o.notes]
     if problems:
         lines += ["", "## Notes from failed runs", "", *(f"- {i}: {n}" for i, n in problems)]
+    outages = [o for o in outcomes if o.outage or o.resumed]
+    if outages:
+        lines += ["", "## Provider outages (the provider failed, not the model)", ""]
+        lines += [
+            f"- {o.id}: resumed {o.resumed} times, {o.replayed} answers replayed"
+            + (f"; still cut off: {o.outage}" if o.outage else "; finished")
+            for o in outages
+        ]
+    if outcomes and outcomes[-1].quota_exhausted:
+        lines += ["", f"**Stopped at {outcomes[-1].id}: the provider's daily limit is used up.** Run the "
+                  "same command again (same --out) after it resets: finished runs replay for free, the "
+                  "rest continue."]  # fmt: skip
     lines += ["", "## Summary", "", *(f"- **{k}**: {v}" for k, v in body["summary"].items())]
     lines += ["", "## Experiments", "", "```json", json.dumps(extra, indent=2), "```"]
     path = folder / "summary.md"

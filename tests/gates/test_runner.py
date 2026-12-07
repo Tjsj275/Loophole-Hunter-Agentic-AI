@@ -180,3 +180,29 @@ def test_fingerprint_depends_on_every_detail():
     changed = [c.model_dump(by_alias=True) for c in REFERENCE]
     changed[1]["rule"]["params"]["max_total"] = "10000.01"
     assert fingerprint(parse_changes(changed)) != one
+
+
+def test_a_rule_whose_amount_is_not_an_amount_cannot_be_applied(world_files, exploits):
+    """Seen live (gpt-oss-20b, SC-04): a field name where an amount belongs crashed the replay gate."""
+    rule = {"id": "R-X", "template": "cumulative_cap", "implements": ["RP3§4.3"],
+            "params": {"max_total": "order_amount_paid_at_least", "on_exceed": "reject",
+                       "channels": ["self_service"]}}  # fmt: skip
+    report = gates(world_files, exploits, parse_changes([{"op": "add_rule", "file": "rules/refund_rules.yaml",
+                                                           "rule": rule}]), "S0")  # fmt: skip
+    assert [r.gate for r in report.results] == ["applies"] and not report.passed
+    assert "max_total is 'order_amount_paid_at_least', not an amount" in report.results[0].details[0]
+
+
+def test_a_patch_that_crashes_the_company_fails_that_gate_not_the_run(world_files, exploits, monkeypatch):
+    def crash(*args):
+        raise ZeroDivisionError("boom")
+
+    monkeypatch.setattr("lh.gates.runner._fuzz", crash)
+    report = gates(world_files, exploits, PATCHES["RP-1"], "S0")
+    fuzz = report["fuzz"]
+    assert (
+        not fuzz.passed
+        and fuzz.summary == "the patched system crashed"
+        and "ZeroDivisionError" in fuzz.details[0]
+    )
+    assert len(report.results) == 6 and not report.passed

@@ -1,0 +1,248 @@
+"""The web app: ask for a check, watch the agents work, and make the decisions only people may make.
+
+    streamlit run src/lh/ui/app.py        (the API must be running: uvicorn lh.api.app:app)
+
+It talks only to the API (LH_API_URL, with LH_API_KEY if the API needs one). If LH_UI_PASSWORD is
+set, nothing is shown until it is entered: that is how a live deployment with a real model is kept
+private, while a public demo (answers replayed from recordings) needs no password.
+"""
+
+import hmac
+import json
+import os
+from pathlib import Path
+
+import httpx
+import streamlit as st
+import yaml
+
+API = os.environ.get("LH_API_URL", "http://localhost:8000").rstrip("/")
+HEADERS = {"X-API-Key": os.environ["LH_API_KEY"]} if os.environ.get("LH_API_KEY") else {}
+PASSWORD = os.environ.get("LH_UI_PASSWORD", "")
+EXAMPLES = yaml.safe_load((Path(__file__).resolve().parents[3] / "demo" / "requests.yaml").read_text("utf-8"))
+PEOPLE = {
+    "EMP-1": "Finance controller (signs off refund rules and changes)",
+    "EMP-2": "Refund manager",
+    "EMP-7": "Head of procurement (signs off procurement rules and changes)",
+    "EMP-8": "Procurement officer",
+}
+STEPS = {
+    "red_team_change": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "audit": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "confirm_report": ("plan", "invariants", "attack", "defend", "package", "decision", "verify"),
+    "evaluate_fix": ("plan", "invariants", "attack", "evaluate", "defend", "package", "decision", "verify"),
+}
+BADGE = {"RUNNING": "🔄", "AWAITING_APPROVAL": "✋", "COMPLETED": "✅", "PARTIAL": "⚠️", "ABSTAINED": "🤷",
+         "NEEDS_CLARIFICATION": "❓", "ALERT": "🚨", "FAILED": "❌"}  # fmt: skip
+
+
+def call(method: str, path: str, **kwargs):
+    response = httpx.request(method, f"{API}{path}", headers=HEADERS, timeout=30, **kwargs)
+    if response.status_code >= 400:
+        detail = response.json().get("detail", response.text) if response.content else response.status_code
+        st.error(f"Refused: {detail}")
+        return None
+    return response.json()
+
+
+def main() -> None:
+    st.set_page_config(page_title="Loophole Hunter", page_icon="🛡️", layout="wide")
+    if PASSWORD and not st.session_state.get("in"):
+        typed = st.text_input("Password", type="password")
+        if typed and hmac.compare_digest(typed.encode(), PASSWORD.encode()):
+            st.session_state["in"] = True
+            st.rerun()
+        st.stop()
+    try:
+        health = httpx.get(f"{API}/health", timeout=10).json()
+    except httpx.HTTPError:
+        st.error(f"The API at {API} is not answering. Start it with: uvicorn lh.api.app:app")
+        st.stop()
+    st.title("🛡️ Loophole Hunter")
+    st.caption(
+        "Voltaro Electronics (a synthetic company). The model proposes; the sandbox and the gates decide; "
+        f"people approve. Model: **{health['model']}**"
+        + (
+            " · **demo mode**: the model's answers are replayed from a recorded run; every execution, "
+            "gate and check runs for real"
+            if health["demo"]
+            else ""
+        )  # fmt: skip
+    )
+    sidebar(health["demo"])
+    run_id = st.session_state.get("run")
+    if run_id:
+        show(run_id)
+    else:
+        new_request(health["demo"])
+
+
+def sidebar(demo: bool) -> None:
+    with st.sidebar:
+        if st.button("➕ New request", use_container_width=True):
+            st.session_state.pop("run", None)
+            st.rerun()
+        st.subheader("Runs")
+        for run in call("GET", "/runs") or []:
+            label = f"{BADGE.get(run['status'], '')} {run['run_id']}: {run['request'][:40]}…"
+            if st.button(label, key=run["run_id"], use_container_width=True):
+                st.session_state["run"] = run["run_id"]
+                st.rerun()
+        if demo and st.button("↺ Reset the demo company", use_container_width=True):
+            call("POST", "/demo/reset")
+            st.success("Every approved change was undone.")
+
+
+def new_request(demo: bool) -> None:
+    titles = [e["title"] for e in EXAMPLES]
+    chosen = st.selectbox("Start from an example", titles)
+    text = next(e["request"] for e in EXAMPLES if e["title"] == chosen)
+    if demo:
+        st.info(text)
+        st.caption("Demo mode runs the recorded examples only. A live deployment accepts any request.")
+    else:
+        text = st.text_area("What should be checked?", text, height=120)
+    if st.button("Start", type="primary"):
+        run = call("POST", "/runs", json={"request": text})
+        if run:
+            st.session_state["run"] = run["run_id"]
+            st.rerun()
+
+
+@st.fragment(run_every=3)
+def show(run_id: str) -> None:
+    run = call("GET", f"/runs/{run_id}")
+    if run is None:
+        return
+    data, plan = run["data"], run["data"].get("plan", {})
+    st.subheader(
+        f"{BADGE.get(run['status'], '')} {run['run_id']} · {run['status'].replace('_', ' ').lower()}"
+    )
+    st.write(f"> {run['request']}")
+    progress(run, plan)
+    for note in run["notes"]:
+        st.warning(note)
+    if plan:
+        with st.expander("The plan", expanded=False):
+            st.json(plan)
+    if run["waiting_for"] == "invariants":
+        sign_off(run)
+    if "attack" in data:  # the package's copies also carry what the sandbox recorded
+        attack(data["attack"], data.get("package", {}).get("findings"))
+    if "defense" in data:
+        defense(data["defense"])
+    if "package" in data:
+        package(data["package"])
+    if run["waiting_for"] == "approval":
+        approval(run)
+    for key in (
+        "verdict",
+        "exposure",
+        "conformance",
+        "investigation",
+        "evaluation",
+        "recommendation",
+        "security_findings",
+        "retest",
+        "verification",
+    ):
+        if key in data:
+            st.markdown(f"### {key.capitalize()}")
+            st.json(data[key])
+    cost = data.get("cost", {})
+    st.caption(f"Model calls {cost.get('calls', 0)} · tokens {cost.get('tokens', 0):,} · "
+               f"cost ${cost.get('usd', 0):.4f}")  # fmt: skip
+    with st.expander("Audit trail (hash-chained)"):
+        for entry in call("GET", f"/runs/{run_id}/audit") or []:
+            st.text(f"{entry['at'][:19]}  {entry['actor']:<12} {entry['event']}")
+
+
+def progress(run: dict, plan: dict) -> None:
+    steps = STEPS.get(plan.get("intent", ""))
+    if not steps or run["step"] not in steps:
+        if run["status"] == "RUNNING":
+            st.info(f"Working: {run['step']} …")
+        return
+    done = steps.index(run["step"]) if run["status"] == "RUNNING" or run["waiting_for"] else len(steps)
+    st.progress(
+        done / len(steps), text=" → ".join(f"**{s}**" if i == done else s for i, s in enumerate(steps))
+    )
+
+
+def sign_off(run: dict) -> None:
+    st.markdown("### ✋ Sign off the business rules to test against")
+    st.caption("The attack only counts a scenario as a loophole if it breaks a rule a person approved.")
+    with st.form("rules"):
+        chosen = [
+            rule["id"]
+            for rule in run["data"]["draft_invariants"]
+            if st.checkbox(
+                f"**{rule['id']}**: {rule['statement']}  \n_sources: {', '.join(rule['sources'])} · "
+                f"{rule['status'].lower()}_",
+                value=True,
+                key=rule["id"],
+            )  # fmt: skip
+        ]
+        who = st.selectbox("Signing off as", list(PEOPLE), format_func=lambda e: f"{e}: {PEOPLE[e]}")
+        if st.form_submit_button("Approve these rules", type="primary"):
+            call("POST", f"/runs/{run['run_id']}/decision", json={"by": who, "approve": chosen})
+            st.rerun()
+
+
+def attack(report: dict, recorded: list | None) -> None:
+    findings = recorded or [{"title": f["title"], "scenario": f} for f in report.get("findings", [])]
+    st.markdown(f"### 🗡️ Attacks that really worked: {len(findings)}")
+    tried = f"{report.get('attempts', 0)} scenarios tried in {report.get('rounds', 0)} rounds"
+    st.caption(f"{tried}; only the ones that broke an approved rule in the sandbox are listed.")
+    for finding in findings:
+        broke = "; ".join(finding.get("violations") or [finding["scenario"].get("target_invariant") or ""])
+        with st.expander(f"{finding['title']} — {broke[:120]}"):
+            for n, step in enumerate(finding["scenario"]["steps"], 1):
+                st.text(f"{n}. " + ", ".join(f"{k}={v}" for k, v in step.items()))
+
+
+def defense(result: dict) -> None:
+    st.markdown(f"### 🛡️ Proposed fix: {result.get('status', '').replace('_', ' ').lower()}")
+    st.caption(f"{result.get('attempts', 0)} attempts. Every attempt runs through all the gates.")
+    for gate in result.get("gates", []):
+        st.write(f"{'✅' if gate['passed'] else '❌'} **{gate['gate']}**: {gate['summary']}")
+
+
+def package(pkg: dict) -> None:
+    st.markdown(f"### 📦 Change package {pkg['package_id']} · {str(pkg['status']).replace('_', ' ').lower()}")
+    st.code(json.dumps(pkg["changes"], indent=1, ensure_ascii=False), language="json")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Who must approve**")
+        for a in pkg.get("approvers", []):
+            st.write(f"- {a['employee']} ({a['role']}): {', '.join(a['approves'])} — {a['reason']}")
+        st.markdown("**Also needs updating**")
+        for m in pkg.get("must_update", []):
+            st.write(f"- {m['node']}: {m['why']}" + (f" → {m['new_value']}" if m.get("new_value") else ""))
+        for test in pkg.get("stale_tests", []):
+            st.write(f"- test {test} will fail and must be updated")
+    with right:
+        st.markdown("**Conflicts found**")
+        for c in pkg.get("conflicts", []):
+            st.write(f"- {c['why']}")
+        st.markdown("**To review**")
+        for r in pkg.get("review", []):
+            st.write(f"- {r['node']}")
+    st.caption(f"Fingerprint {pkg['fingerprint'][:16]}…: an approval is valid only for exactly this change.")
+
+
+def approval(run: dict) -> None:
+    st.markdown("### ✋ Your decision")
+    who = st.selectbox("Deciding as", list(PEOPLE), format_func=lambda e: f"{e}: {PEOPLE[e]}", key="who")
+    note = st.text_input("Reason (for a rejection) or the change you want (for a modification)")
+    approve, reject, modify = st.columns(3)
+    target = f"/runs/{run['run_id']}/decision"
+    if approve.button("Approve and execute", type="primary"):
+        call("POST", target, json={"by": who, "verdict": "approve"})
+    if reject.button("Reject"):
+        call("POST", target, json={"by": who, "verdict": "reject", "reason": note})
+    if modify.button("Ask for a modification"):
+        call("POST", target, json={"by": who, "verdict": "modify", "request": note})
+
+
+main()

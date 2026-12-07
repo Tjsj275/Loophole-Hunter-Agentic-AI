@@ -8,10 +8,15 @@ dependencies = [
     "pydantic-settings>=2.6",
     "pyyaml>=6.0",
     "structlog>=24.4",
-    "fastembed>=0.7",
     "anthropic>=2.16",
     "httpx>=0.28",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "streamlit>=1.40",
 ]
+
+[project.optional-dependencies]
+embeddings = ["fastembed>=0.7"]  # semantic search; the app runs without it
 
 [dependency-groups]
 dev = [

@@ -9,7 +9,7 @@ from evalkit import ground_truth as gt
 from evalkit.harness import load_scenarios, random_attacker_recall, run_all, summary, write_report
 from evalkit.reference_agent import reference_llm
 
-from lh.llm.client import MockLLM
+from lh.llm.client import LLMQuotaExhausted, LLMUnavailable, MockLLM
 
 SCENARIOS = {s["id"]: s for s in load_scenarios()}
 
@@ -105,3 +105,58 @@ def test_the_report_is_written(perfect, world_files, tmp_path):
 def test_reference_agent_never_reaches_a_model():
     source = (gt.PROJECT_ROOT / "tools" / "evalkit" / "reference_agent.py").read_text(encoding="utf-8")
     assert "make_llm" not in source and "anthropic" not in source and "httpx" not in source
+
+
+def failing_at(call: int, error: Exception, agent, asked: list):
+    """The agent's model behind a provider that fails once, at the `call`-th question."""
+
+    class Provider:
+        def complete(self, system, messages):
+            asked.append((system, tuple(m.content for m in messages)))
+            if len(asked) == call:
+                raise error
+            return model.complete(system, messages)
+
+    def make(scenario):
+        nonlocal model
+        model = agent(scenario)
+        return Provider()
+
+    model = None
+    return make
+
+
+def test_a_run_cut_off_by_the_provider_resumes_where_it_stopped(perfect, world_files, tmp_path):
+    asked = []
+    outage = failing_at(3, LLMUnavailable("HTTP 503: high demand"), perfect, asked)
+    (outcome,) = run_all([SCENARIOS["SC-01"]], outage, world_files.db, fuzz_scenarios=20,
+                         answers=tmp_path, outage_retries=2, pause=0)  # fmt: skip
+    assert outcome.passed and outcome.outage is None and outcome.resumed == 1 and outcome.replayed >= 2
+    assert len(asked) - len(set(asked)) == 1  # only the question the outage swallowed was asked twice
+    report = write_report([outcome], {}, tmp_path / "report").read_text(encoding="utf-8")
+    assert "- SC-01: resumed 1 times" in report and "finished" in report
+
+
+def test_without_retries_an_outage_is_reported_as_the_providers_not_the_models(perfect, world_files):
+    outage = failing_at(3, LLMUnavailable("HTTP 503: high demand"), perfect, [])
+    (outcome,) = run_all([SCENARIOS["SC-01"]], outage, world_files.db, fuzz_scenarios=20)
+    assert not outcome.passed and outcome.outage == "HTTP 503: high demand" and outcome.resumed == 0
+    assert summary([outcome])["runs_cut_off_by_the_provider"] == 1
+
+
+def test_a_used_up_daily_limit_stops_the_evaluation_and_the_next_day_continues(
+    perfect, world_files, tmp_path
+):
+    quota = failing_at(3, LLMQuotaExhausted("HTTP 429: tokens per day"), perfect, [])
+    two = [SCENARIOS["SC-01"], SCENARIOS["SC-07"]]
+    outcomes = run_all(two, quota, world_files.db, fuzz_scenarios=20, answers=tmp_path,
+                       outage_retries=3, pause=0)  # fmt: skip
+    assert [o.id for o in outcomes] == ["SC-01"] and outcomes[0].quota_exhausted
+    assert outcomes[0].resumed == 0  # no point retrying until the limit resets
+    report = write_report(outcomes, {}, tmp_path / "report").read_text(encoding="utf-8")
+    assert "Stopped at SC-01: the provider's daily limit is used up" in report
+    asked = []
+    tomorrow = failing_at(0, AssertionError(), perfect, asked)  # never fails
+    outcomes = run_all(two, tomorrow, world_files.db, fuzz_scenarios=20, answers=tmp_path)
+    assert all(o.passed for o in outcomes) and outcomes[0].replayed >= 2
+    assert len(asked) == sum(o.calls for o in outcomes) - outcomes[0].replayed  # paid answers not re-asked

@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     llm_replay: Path | None = None  # ... or answer from such a file instead of calling a model
     llm_cache: bool = False  # with llm_record: reuse recorded answers, ask the model only new questions
 
+    # --- The API and the web app ---
+    api_key: SecretStr | None = None  # if set, every API request but /health must send it (X-API-Key)
+    gate_fuzz_scenarios: int = 200  # random attacks per gate run (fewer makes a demo faster)
+    demo: bool = False  # demo mode: model answers are replayed (LH_LLM_REPLAY), production resettable
+
     # --- Synthetic world (values fixed by docs/WORLD_SPEC.md §1) ---
     world_seed: int = 20261120
     world_now: datetime = datetime.fromisoformat("2026-11-20T10:00:00+05:30")

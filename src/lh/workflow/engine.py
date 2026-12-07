@@ -108,10 +108,43 @@ class Workflow:
     # ------------------------------------------------------------------ public
 
     def start(self, request: str) -> Run:
+        return self._advance(self.create(request))
+
+    def create(self, request: str) -> Run:
+        """A new run, saved but not started: resume() starts it (the API does so in the background)."""
         run = Run(f"RUN-{uuid.uuid4().hex[:8].upper()}", request)
         self.audit.record("run_started", "user", run=run.run_id, request=request)
         self._save(run)
-        return self._advance(run)
+        return run
+
+    def decide(self, run_id: str, decision: dict) -> Run:
+        """Record a person's decision at a pause, without continuing: resume() continues the run.
+        A decision that is not allowed raises ValueError and changes nothing."""
+        run = self.load(run_id)
+        if not run.waiting_for:
+            raise ValueError(f"{run_id} is not waiting for a decision")
+        self._decide(run, decision)
+        self._save(run)
+        return run
+
+    def view(self, run_id: str) -> dict:
+        """A run as JSON-ready data."""
+        return _plain(self.load(run_id))
+
+    def fail(self, run_id: str, reason: str) -> None:
+        """Mark a run that crashed outside the steps' own error handling: it must not look RUNNING."""
+        run = self.load(run_id)
+        run.status, run.waiting_for = RunStatus.FAILED, None
+        run.notes.append(f"failed: {reason}")
+        self.audit.record("run_failed", "system", run=run_id, reason=reason)
+        self._save(run)
+
+    def runs(self) -> list[dict]:
+        """Every run, newest first, without its details."""
+        with self._db() as db:
+            rows = db.execute("SELECT body, updated FROM runs ORDER BY updated DESC").fetchall()
+        keys = ("run_id", "request", "status", "step", "waiting_for")
+        return [{**{k: json.loads(body)[k] for k in keys}, "updated": updated} for body, updated in rows]
 
     def retest(self, changes: list[dict], by: str = "config-commit") -> Run:
         """SC-09: a configuration change was committed. Re-run every known attack against it, look for

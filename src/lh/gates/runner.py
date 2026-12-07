@@ -13,6 +13,7 @@ All gates are deterministic: the same patch always gets the same report.
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from lh.attack.random_attacker import RandomAttacker
@@ -75,17 +76,77 @@ def run_gates(inputs: GateInputs, db_path: Path | None = None, config_dir: Path 
             result = GateResult("applies", False, "the change cannot be applied", (str(exc),))
             return GateReport(fingerprint(everything), (result,))
         with box:
-            stale, regression = _regression(production, candidate, everything)
-            replayed = replay(db_path, candidate)
+            if problems := _amount_problems(box):
+                result = GateResult("applies", False, "the change cannot be applied", tuple(problems))
+                return GateReport(fingerprint(everything), (result,))
+            # a patch that makes Voltaro's code crash fails the gate that found it: never the whole run
+            try:
+                stale, regression = _regression(production, candidate, everything)
+            except Exception as exc:
+                stale, regression = (), _crashed("regression", exc)
+            try:
+                replayed = replay(db_path, candidate)
+                replay_result = _replay(replayed, box.conn)
+            except Exception as exc:
+                replayed, replay_result = None, _crashed("replay", exc)
             results = (
                 GateResult("applies", True, f"{len(everything)} changes applied and loaded"),
-                _exploits(box, inputs),
+                _safely("exploits", lambda: _exploits(box, inputs)),
                 regression,
-                _fuzz(box, inputs, _domains(everything)),
-                _legitimate(box, db_path, target, candidate, _domains(everything)),
-                _replay(replayed, box.conn),
+                _safely("fuzz", lambda: _fuzz(box, inputs, _domains(everything))),
+                _safely(
+                    "legitimate", lambda: _legitimate(box, db_path, target, candidate, _domains(everything))
+                ),
+                replay_result,
             )
         return GateReport(fingerprint(everything), results, stale, replayed)
+
+
+AMOUNT_PARAMS = ("max_total", "threshold")
+
+
+def _amount_problems(box: Sandbox) -> list[str]:
+    """Voltaro's rule engine reads amounts only when a request arrives. Check them now, so a malformed
+    one is a clear "cannot be applied" (which the defender may correct) instead of a crash later."""
+    problems = []
+    for service in (box.refunds, box.purchasing):
+        for rule in service.rules:
+            values = {name: rule.params[name] for name in AMOUNT_PARAMS if name in rule.params}
+            scope = rule.params.get("applies_to") or {}
+            if "order_amount_paid_at_least" in scope:
+                values["applies_to.order_amount_paid_at_least"] = scope["order_amount_paid_at_least"]
+            problems += [
+                f'rule {rule.id}: {name} is {value!r}, not an amount (write rupees as "5000.00", a setting '
+                'as "$NAME", or order.amount_paid for max_total)'
+                for name, value in values.items()
+                if not _is_amount(value, allow_order=name != "applies_to.order_amount_paid_at_least")
+            ]
+    return problems
+
+
+def _is_amount(value, allow_order: bool) -> bool:
+    if value == "order.amount_paid":
+        return allow_order
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    return amount.is_finite() and amount.as_tuple().exponent >= -2
+
+
+def _safely(gate: str, check) -> GateResult:
+    try:
+        return check()
+    except Exception as exc:
+        return _crashed(gate, exc)
+
+
+def _crashed(gate: str, exc: Exception) -> GateResult:
+    return GateResult(gate, False, "the patched system crashed", (f"{type(exc).__name__}: {exc}"[:300],))
 
 
 def _facts(conn, record: str) -> str:

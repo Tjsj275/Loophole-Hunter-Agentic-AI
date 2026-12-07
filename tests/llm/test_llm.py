@@ -80,8 +80,9 @@ def server(*responses):
 
 
 def openai(transport, **extra):
+    extra = {"llm_max_retries": 1, **extra}
     settings = Settings(llm_provider="openai_compat", llm_model="local", llm_base_url="http://x/v1",
-                        llm_max_retries=1, llm_price_input=1.0, llm_price_output=2.0, **extra)  # fmt: skip
+                        llm_price_input=1.0, llm_price_output=2.0, **extra)  # fmt: skip
     return OpenAICompatLLM(settings, transport)
 
 
@@ -160,14 +161,16 @@ def test_the_cache_asks_the_model_only_new_questions(tmp_path):
     from lh.llm.client import CachedLLM
 
     path = tmp_path / "run.jsonl"
-    RecordingLLM(MockLLM(["old answer"]), path).complete("s", [Message("user", "a")])
+    question = [Message("user", "a" * 400)]
+    recorded = RecordingLLM(MockLLM(["old answer"]), path).complete("s", question)
     model = MockLLM(["new answer"])
     cache = CachedLLM(model, path)
-    old = cache.complete("s", [Message("user", "a")])
+    old = cache.complete("s", question)
     new = cache.complete("s", [Message("user", "b")])
-    assert (old.text, old.input_tokens, new.text) == ("old answer", 0, "new answer")  # a hit costs nothing
+    assert (old, new.text) == (recorded, "new answer")  # the replayed answer keeps its real cost
+    assert old.input_tokens == 100 and cache.hits == 1
     assert len(model.seen) == 1 and cache.complete("s", [Message("user", "b")]).text == "new answer"
-    assert len(path.read_text(encoding="utf-8").splitlines()) == 2  # the new answer was recorded
+    assert cache.hits == 2 and len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_the_cache_never_answers_with_another_models_words(tmp_path):
@@ -242,3 +245,57 @@ def test_models_without_server_fallback_do_not_ask_for_it():
     fake = FakeClaude()
     claude(fake, "claude-haiku-5-5").complete("s", [Message("user", "u")])
     assert "fallbacks" not in fake.requests[0]
+
+
+def test_overload_waits_grow_to_a_minute(monkeypatch):  # Google's "high demand" 503s last minutes
+    waits = []
+    monkeypatch.setattr("lh.llm.client.time.sleep", waits.append)
+    transport, _ = server((503, {}))
+    with pytest.raises(LLMUnavailable):
+        openai(transport, llm_max_retries=6).complete("s", [Message("user", "u")])
+    assert waits == [5, 10, 20, 40, 60, 60]
+
+
+def test_an_answer_sent_as_a_tool_call_is_still_read():  # Gemini does this without being offered tools
+    call = {"function": {"name": "answer", "arguments": '{"verdict": "x"}'}}
+    body = {"model": "local", "choices": [{"message": {"content": None, "tool_calls": [call]}}]}
+    transport, _ = server((200, body))
+    assert openai(transport).complete("s", [Message("user", "u")]).text == '{"verdict": "x"}'
+
+
+GROQ_DAILY = {"error": {"message": "Rate limit reached for model `m` in organization `org_01abcdef99` "
+                        "on tokens per day (TPD): Limit 200000"}}  # fmt: skip
+
+
+def test_a_used_up_daily_limit_stops_at_once_and_names_no_account(monkeypatch):
+    from lh.llm.client import LLMQuotaExhausted
+
+    monkeypatch.setattr("lh.llm.client.time.sleep", lambda _: pytest.fail("waited for hours"))
+    transport, calls = server((429, GROQ_DAILY))
+    with pytest.raises(LLMQuotaExhausted) as caught:
+        openai(transport, llm_max_retries=6).complete("s", [Message("user", "u")])
+    assert len(calls) == 1 and "org_01abcdef99" not in str(caught.value) and "org_***" in str(caught.value)
+
+
+def test_a_rolling_daily_limit_that_frees_up_in_minutes_is_waited_for(monkeypatch):
+    waits = []
+    monkeypatch.setattr("lh.llm.client.time.sleep", waits.append)
+    replies = iter([httpx.Response(429, headers={"retry-after": "300"}, json=GROQ_DAILY),
+                    httpx.Response(OK[0], json=OK[1])])  # fmt: skip
+    transport = httpx.MockTransport(lambda request: next(replies))
+    assert openai(transport).complete("s", [Message("user", "u")]).text == "hi" and waits == [300.0]
+
+
+def test_a_stray_tool_call_is_asked_again_and_never_counts_as_an_outage(monkeypatch):
+    monkeypatch.setattr("lh.llm.client.time.sleep", lambda _: None)
+    stray = (
+        400,
+        {"error": {"message": "Tool choice is none, but model called a tool", "code": "tool_use_failed"}},
+    )
+    transport, calls = server(stray, OK)
+    assert openai(transport, llm_max_retries=3).complete("s", [Message("user", "u")]).text == "hi"
+    assert len(calls) == 2
+    transport, calls = server(stray)
+    with pytest.raises(LLMError) as caught:
+        openai(transport, llm_max_retries=2).complete("s", [Message("user", "u")])
+    assert not isinstance(caught.value, LLMUnavailable) and len(calls) == 3

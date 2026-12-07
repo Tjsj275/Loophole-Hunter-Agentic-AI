@@ -1,0 +1,12 @@
+# Render blueprint: a free web service built from the Dockerfile (demo mode: replayed answers, no key).
+services:
+  - type: web
+    name: loophole-hunter
+    runtime: docker
+    plan: free
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: LH_LLM_MODEL
+        value: openai/gpt-oss-120b   # the model whose recorded answers the demo replays
+      - key: LH_API_KEY
+        generateValue: true          # the API is internal; the key still guards it

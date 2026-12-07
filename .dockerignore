@@ -1,0 +1,13 @@
+# Never in any image: secrets, local runs, the virtual environment
+.env
+.env.*
+agentenv/
+runs/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.git/
+tests/
+world/data/
+eval/results/

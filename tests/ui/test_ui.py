@@ -1,0 +1,86 @@
+"""The web app, driven like a person would: start a check, sign off the rules, approve the package."""
+
+import socket
+import sqlite3
+import threading
+import time
+from contextlib import closing
+
+import pytest
+import uvicorn
+from evalkit import ground_truth as gt
+from evalkit.harness import load_scenarios
+from evalkit.reference_agent import reference_llm
+from streamlit.testing.v1 import AppTest
+
+from lh.api.app import create_app
+from lh.core.settings import PROJECT_ROOT
+from lh.workflow.engine import Workflow
+
+SC01 = load_scenarios(["SC-01"])[0]
+APP = str(PROJECT_ROOT / "src" / "lh" / "ui" / "app.py")
+
+
+@pytest.fixture
+def api(world_files, tmp_path, monkeypatch):
+    production = gt.build_state("S0", tmp_path / "production")
+    with closing(sqlite3.connect(f"{world_files.db.as_uri()}?mode=ro", uri=True)) as conn:
+        llm = reference_llm(SC01, conn, world_files.labels["orders"])
+    flow = Workflow(llm, production, world_files.db, tmp_path / "state", fuzz_scenarios=20)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(flow, api_key="k"), port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+    monkeypatch.setenv("LH_API_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("LH_API_KEY", "k")
+    yield flow
+    server.should_exit = True
+
+
+def wait(flow, run_id, seconds=300):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        run = flow.load(run_id)
+        if run.status != "RUNNING" or run.waiting_for:
+            return run
+        time.sleep(0.2)
+    raise AssertionError("still running")
+
+
+def test_a_person_runs_a_check_end_to_end_in_the_web_app(api):
+    flow = api
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    assert not app.exception and app.title[0].value.endswith("Loophole Hunter")
+    app.selectbox[0].select("Red-team a change before it goes live").run()
+    assert "₹10,000" in app.text_area[0].value
+    next(b for b in app.button if b.label == "Start").click().run()
+    (run,) = flow.runs()
+    run = wait(flow, run["run_id"])
+    assert run.waiting_for == "invariants"
+
+    app.run()  # the page shows the sign-off form, every proposed rule ticked
+    assert len(app.checkbox) == len(run.data["draft_invariants"]) and all(c.value for c in app.checkbox)
+    next(b for b in app.button if b.label == "Approve these rules").click().run()
+    run = wait(flow, run.run_id)
+    assert run.status == "AWAITING_APPROVAL"
+
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    markdown = " ".join(m.value for m in app.markdown)
+    assert "Attacks that really worked: 8" in markdown and "Change package" in markdown
+    next(b for b in app.button if b.label == "Approve and execute").click().run()
+    run = wait(flow, run.run_id)
+    assert run.data["package"]["status"] == "EXECUTED" and not app.exception
+
+
+def test_a_password_keeps_everything_hidden(api, monkeypatch):
+    monkeypatch.setenv("LH_UI_PASSWORD", "open sesame")
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    assert not app.title and len(app.text_input) == 1  # only the password field
+    app.text_input[0].input("wrong").run()
+    assert not app.title
+    app.text_input[0].input("open sesame").run()
+    assert app.title[0].value.endswith("Loophole Hunter")
