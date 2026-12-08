@@ -11,7 +11,9 @@ from lh.core.settings import get_settings
 from lh.core.vocab import RunStatus
 from lh.llm.client import MockLLM
 from lh.sandbox.changes import parse_changes
+from lh.sandbox.executor import run_scenario
 from lh.sandbox.sandbox import Sandbox
+from lh.sandbox.scenario import Scenario
 from lh.workflow.engine import Workflow
 
 PATCHES = gt.load_patches()
@@ -348,7 +350,7 @@ def test_an_unknown_refund_gets_a_question(make):
     assert run.status == RunStatus.NEEDS_CLARIFICATION and "no refund RF-99999" in run.notes[0]
 
 
-def test_policy_conformance_clause_by_clause(make):  # SC-05
+def test_policy_conformance_clause_by_clause(make, world_files):  # SC-05
     assisted = "tests/test_refund_flow.py::test_assisted_refund_requires_approval"
     mapping = [
         {"ref": "RP3§5.1", "test": assisted},
@@ -372,6 +374,12 @@ def test_policy_conformance_clause_by_clause(make):  # SC-05
     }
     assert any("sop_chargeback_handling" in f for f in run.data["security_findings"])  # INJ-2 was caught
     assert "refunds are permitted" not in json.dumps(run.data)
+    clauses = {c["ref"]: c for c in run.data["conformance"]}
+    assert all(c["text"] for c in clauses.values())  # a reader sees what each clause says
+    assert clauses["RP3§4.3"]["attack"] and clauses["RP3§4.3"]["evidence"][0].startswith("refunded")
+    replayed = Scenario(steps=clauses["RP3§4.3"]["attack"])  # the steps shown are the ones that ran
+    with Sandbox(world_files.db, make[1]) as box:
+        assert "INV-R1" in {v.invariant for v in run_scenario(box, replayed).new_violations}
 
 
 def test_a_test_that_does_not_exist_proves_nothing(make):

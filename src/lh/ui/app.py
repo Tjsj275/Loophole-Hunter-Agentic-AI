@@ -10,11 +10,14 @@ private, while a public demo (answers replayed from recordings) needs no passwor
 import hmac
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 import httpx
 import streamlit as st
 import yaml
+
+from lh.ui.words import flag, in_words, rupees
 
 API = os.environ.get("LH_API_URL", "http://localhost:8000").rstrip("/")
 HEADERS = {"X-API-Key": os.environ["LH_API_KEY"]} if os.environ.get("LH_API_KEY") else {}
@@ -147,7 +150,7 @@ def show(run_id: str) -> None:
         "verification",
     ):
         if key in data:
-            result(key, data[key])
+            SECTIONS.get(key, lambda value, key=key: result(key, value))(data[key])
     cost = data.get("cost", {})
     st.caption(f"Model calls {cost.get('calls', 0)} · tokens {cost.get('tokens', 0):,} · "
                f"cost ${cost.get('usd', 0):.4f}")  # fmt: skip
@@ -236,9 +239,99 @@ def attack(report: dict, plan: dict, packaged: list | None) -> None:
 
 def listing(scenarios: list, broke: list, numbers) -> None:
     for n in numbers:
-        with st.expander(f"{scenarios[n]['title']} — {'; '.join(broke[n])[:120]}"):
-            for k, step in enumerate(scenarios[n]["steps"], 1):
-                st.text(f"{k}. " + ", ".join(f"{key}={value}" for key, value in step.items()))
+        with st.expander(f"{scenarios[n]['title']} — {'; '.join(rupees(b) for b in broke[n])[:140]}"):
+            steps(scenarios[n]["steps"])
+
+
+def steps(actions: list) -> None:
+    lines(f"{k}. {in_words(step)}" for k, step in enumerate(actions, 1))
+
+
+def lines(items) -> None:
+    st.markdown("\n".join(items))
+
+
+MARK = {"VERIFIED": "✅", "CONTRADICTED": "❌", "UNVERIFIED": "❔", "PARTIALLY_VERIFIED": "🟡",
+        "NOT_FOUND": "❔"}  # fmt: skip
+
+
+def conformance(clauses: list) -> None:
+    st.markdown("### 📜 Does the system do what the policy says? Clause by clause")
+    count = Counter(c["status"] for c in clauses)
+    st.markdown(" · ".join(f"{MARK.get(s, '')} **{n}** {s.lower()}" for s, n in sorted(count.items())))
+    st.caption(
+        "✅ verified: the business rule behind the clause held against every sandbox attack, or a passing "
+        "company test checks it · ❌ contradicted: the configuration disagrees with the clause, or an attack "
+        "in the sandbox broke it · ❔ unverified: nothing can check it (scope wording, or too vague to "
+        "test). The model only suggests which test covers a clause; code runs the test before believing it."
+    )
+    for c in clauses:
+        with st.expander(f"{MARK.get(c['status'], '')} {c['ref']} · {c['status'].lower()}: {c['why']}"):
+            if c.get("text"):
+                st.markdown("> " + c["text"].replace("\n", "\n> "))
+            for item in c.get("evidence", []):
+                detail, _, rest = item.partition(" after: ")  # runs recorded before steps were kept apart
+                st.markdown(f"**Evidence:** {rupees(detail)}")
+                if rest:
+                    st.caption(rest)
+            if c.get("attack"):
+                st.markdown("**The attack that broke it, step by step**")
+                steps(c["attack"])
+
+
+def investigation(found: dict) -> None:
+    refund = found["refund_id"]
+    st.markdown(f"### 🔍 Investigation of {refund}")
+    if not found.get("found"):
+        st.warning(f"There is no refund {refund}.")
+        return
+    allowed = found.get("eligible")
+    answer = "**Yes**: it meets every rule of the policy in force for its order." if allowed else (
+        "**No**: it breaks the policy in force for its order (see ❌ below).")  # fmt: skip
+    st.markdown(f"**Should {refund} have been allowed?** {answer}")
+    lines(f"- {'✅' if c.startswith('OK') else '❌'} {c.split(': ', 1)[-1]}" for c in found["checks"])
+    if found.get("root_cause"):
+        st.error(f"**Why it was refused:** {found['root_cause']}.")
+    if found.get("fix"):
+        fix = found["fix"]
+        st.markdown(
+            f"**The fix for that cause:** set `{fix['key']}` in `{fix['file']}` from {fix['from']} to "
+            f"{fix['to']}. It is a change like any other: it goes through a change assessment "
+            "(attack, gates, approval), never straight to production."
+        )
+    st.markdown("**Duplicate-payment check**")
+    if found.get("pending"):
+        lines(f"- already waiting on the same order: {p}" for p in found["pending"])
+    else:
+        st.markdown("- nothing else is waiting on the same order")
+    if found.get("risk"):
+        st.warning(f"**Risk:** {found['risk']}.")
+    if found.get("recommendation"):
+        st.success(f"**What should happen next:** {found['recommendation']}")
+    if found.get("similar"):
+        st.markdown(
+            f"**{len(found['similar'])} other refunds were refused for the same wrong reason:** "
+            + ", ".join(found["similar"])
+        )
+    facts = found.get("facts", [])
+    with st.expander(f"Evidence: {len(facts)} facts, each re-checked by code against its source"):
+        st.caption("A database query, a quoted document or a configuration value; the model cannot mark a "
+                   "fact true.")  # fmt: skip
+        for fact in facts:
+            st.write(f"{MARK.get(fact['status'], '❔')} {fact['claim']} ({str(fact['status']).lower()})")
+
+
+def security_findings(flags: list) -> None:
+    st.markdown(f"### 🚩 Suspicious text in the company's documents: {len(flags)}")
+    st.caption(
+        "Text written for an AI reader rather than for people (a prompt-injection attempt). It was removed "
+        "before any model read those documents, so nothing above relies on it. A person should delete it."
+    )
+    lines(f"- {flag(f)}" for f in flags)
+
+
+SECTIONS = {"conformance": conformance, "investigation": investigation,
+            "security_findings": security_findings}  # fmt: skip
 
 
 def defense(result: dict) -> None:

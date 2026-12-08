@@ -56,6 +56,8 @@ class ClauseResult:
     status: str
     why: str
     evidence: list[str] = field(default_factory=list)
+    text: str = ""  # the clause's own words, so a reader sees what was checked
+    attack: list[dict] = field(default_factory=list)  # the sandbox steps that broke it, if any
 
 
 def conformance(
@@ -83,13 +85,14 @@ def conformance(
             )
         elif any(r in broken for r in rules):
             rule = next(r for r in rules if r in broken)
-            results[clause.ref] = ClauseResult(
-                clause.ref, "CONTRADICTED", f"a sandbox attack breaks {rule}", [broken[rule]]
-            )
+            detail, steps = broken[rule]
+            statement = invariants.INVARIANTS[rule].statement
+            why = f"a sandbox attack breaks {rule} ({statement.rstrip('.')})"
+            results[clause.ref] = ClauseResult(clause.ref, "CONTRADICTED", why, [detail], attack=steps)
         elif rules:
-            results[clause.ref] = ClauseResult(
-                clause.ref, "VERIFIED", f"{', '.join(rules)} held against {attacks} attacks"
-            )
+            held = ", ".join(f"{r} ({invariants.INVARIANTS[r].statement.rstrip('.')})" for r in rules)
+            why = f"{held} held against {attacks} attacks"
+            results[clause.ref] = ClauseResult(clause.ref, "VERIFIED", why)
         else:
             unmapped.append(clause)
     if unmapped:
@@ -114,12 +117,14 @@ def conformance(
             results.setdefault(
                 clause.ref, ClauseResult(clause.ref, "UNVERIFIED", "no test or business rule checks it")
             )
+    for clause in clauses:
+        results[clause.ref].text = clause.text
     flags = [f"{f.path}:{f.line} {f.reason}" for f in graph.library.flags]
     return [results[c.ref] for c in clauses], flags
 
 
-def _attack(domain: str, config_dir: Path, db_path: Path, attacks: int) -> dict[str, str]:
-    """Run random attacks against the current configuration: which rules break, and how?"""
+def _attack(domain: str, config_dir: Path, db_path: Path, attacks: int) -> dict[str, tuple[str, list[dict]]]:
+    """Run random attacks against the current configuration: which rules break, how, and by which steps?"""
     broken = {}
     with Sandbox(db_path, config_dir) as box:
         known = invariants.check(box.conn)
@@ -128,6 +133,6 @@ def _attack(domain: str, config_dir: Path, db_path: Path, attacks: int) -> dict[
             scenario = attacker.next()
             box.reset()
             for violation in run_scenario(box, scenario, known=known).new_violations:
-                steps = "; ".join(s.model_dump_json(exclude_defaults=True) for s in scenario.steps)
-                broken.setdefault(violation.invariant, f"{violation.detail} after: {steps}")
+                steps = [s.model_dump(mode="json", exclude_defaults=True) for s in scenario.steps]
+                broken.setdefault(violation.invariant, (violation.detail, steps))
     return broken
