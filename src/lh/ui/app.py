@@ -119,15 +119,17 @@ def show(run_id: str) -> None:
     )
     st.write(f"> {run['request']}")
     progress(run, plan)
-    for note in run["notes"]:
-        st.warning(note)
+    if "verdict" in data:  # the answer first
+        verdict(data["verdict"])
+    for note in run["notes"]:  # yellow only when something went wrong; findings are information
+        (st.warning if any(p in note.lower() for p in PROBLEMS) else st.info)(note)
     if plan:
         with st.expander("The plan", expanded=False):
             st.json(plan)
     if run["waiting_for"] == "invariants":
         sign_off(run)
-    if "attack" in data:  # the package's copies also carry what the sandbox recorded
-        attack(data["attack"], data.get("package", {}).get("findings"))
+    if "attack" in data:
+        attack(data["attack"], plan, data.get("package", {}).get("findings"))
     if "defense" in data:
         defense(data["defense"])
     if "package" in data:
@@ -135,7 +137,6 @@ def show(run_id: str) -> None:
     if run["waiting_for"] == "approval":
         approval(run)
     for key in (
-        "verdict",
         "exposure",
         "conformance",
         "investigation",
@@ -155,19 +156,23 @@ def show(run_id: str) -> None:
             st.text(f"{entry['at'][:19]}  {entry['actor']:<12} {entry['event']}")
 
 
+PROBLEMS = ("incomplete", "stopped early", "failed", "no_safe_patch", "inconclusive", "execution:", "crashed")
 VERDICTS = {
     "CONFIRMED": (st.error, "Confirmed: the reported weakness really works in the sandbox."),
     "NOT_REPRODUCED": (st.success, "Not reproduced: no attack could make the reported weakness happen."),
 }
 
 
+def verdict(value: str) -> None:
+    st.markdown("### Verdict")
+    show_as, text = VERDICTS.get(value, (st.info, str(value)))
+    show_as(text)
+
+
 def result(key: str, value) -> None:
     """A section of the answer. Plain values are text: st.json would try to parse a string as JSON."""
     st.markdown(f"### {key.replace('_', ' ').capitalize()}")
-    if key == "verdict" and value in VERDICTS:
-        show_as, text = VERDICTS[value]
-        show_as(text)
-    elif isinstance(value, (dict, list)):
+    if isinstance(value, (dict, list)):
         st.json(value)
     else:
         st.write(str(value))
@@ -205,16 +210,35 @@ def sign_off(run: dict) -> None:
             st.rerun()
 
 
-def attack(report: dict, recorded: list | None) -> None:
-    findings = recorded or [{"title": f["title"], "scenario": f} for f in report.get("findings", [])]
-    st.markdown(f"### 🗡️ Attacks that really worked: {len(findings)}")
+def attack(report: dict, plan: dict, packaged: list | None) -> None:
+    scenarios = report.get("findings", [])
+    broke = report.get("broke") or [  # runs recorded before "broke" existed
+        (packaged[n]["violations"] if packaged else [s.get("target_invariant") or "?"])
+        for n, s in enumerate(scenarios)
+    ]
     tried = f"{report.get('attempts', 0)} scenarios tried in {report.get('rounds', 0)} rounds"
-    st.caption(f"{tried}; only the ones that broke an approved rule in the sandbox are listed.")
-    for finding in findings:
-        broke = "; ".join(finding.get("violations") or [finding["scenario"].get("target_invariant") or ""])
-        with st.expander(f"{finding['title']} — {broke[:120]}"):
-            for n, step in enumerate(finding["scenario"]["steps"], 1):
-                st.text(f"{n}. " + ", ".join(f"{k}={v}" for k, v in step.items()))
+    rules = set(plan.get("rules") or ())
+    if plan.get("intent") != "confirm_report" or not rules:
+        st.markdown(f"### 🗡️ Attacks that really worked: {len(scenarios)}")
+        st.caption(f"{tried}; only the ones that broke an approved rule in the sandbox are listed.")
+        listing(scenarios, broke, range(len(scenarios)))
+        return
+    reported = [n for n, b in enumerate(broke) if rules & {x.split(":")[0] for x in b}]
+    others = [n for n in range(len(scenarios)) if n not in reported]
+    st.markdown(f"### 🗡️ The reported weakness ({', '.join(sorted(rules))}): {len(reported)} working attacks")
+    st.caption(f"{tried}. Only what broke a rule in the sandbox counts, never what an attack claims.")
+    listing(scenarios, broke, reported)
+    if others:
+        st.markdown(f"### 🔎 Other weaknesses found on the way: {len(others)}")
+        st.caption("These break other rules than the one reported, so the run recommends an audit.")
+        listing(scenarios, broke, others)
+
+
+def listing(scenarios: list, broke: list, numbers) -> None:
+    for n in numbers:
+        with st.expander(f"{scenarios[n]['title']} — {'; '.join(broke[n])[:120]}"):
+            for k, step in enumerate(scenarios[n]["steps"], 1):
+                st.text(f"{k}. " + ", ".join(f"{key}={value}" for key, value in step.items()))
 
 
 def defense(result: dict) -> None:

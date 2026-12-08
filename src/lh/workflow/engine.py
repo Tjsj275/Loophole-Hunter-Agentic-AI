@@ -244,6 +244,10 @@ class Workflow:
             "attempts": len(report.attempts),
             "rounds": report.rounds,
             "findings": [f.scenario.model_dump(mode="json") for f in report.findings],
+            # what the sandbox recorded for each finding (the scenario only names what the attacker expected)
+            "broke": [
+                [f"{v.invariant}: {v.detail}" for v in f.result.new_violations] for f in report.findings
+            ],
         }
         self._remember(run, plan["domain"], run.data["attack"]["findings"])
         self._next(run)

@@ -23,7 +23,7 @@ APP = str(PROJECT_ROOT / "src" / "lh" / "ui" / "app.py")
 @pytest.fixture
 def api(world_files, tmp_path, monkeypatch, request):
     scenario = load_scenarios([getattr(request, "param", "SC-01")])[0]
-    production = gt.build_state("S0", tmp_path / "production")
+    production = gt.build_state(scenario["state"], tmp_path / "production")
     with closing(sqlite3.connect(f"{world_files.db.as_uri()}?mode=ro", uri=True)) as conn:
         llm = reference_llm(scenario, conn, world_files.labels["orders"])
     flow = Workflow(llm, production, world_files.db, tmp_path / "state", fuzz_scenarios=20)
@@ -102,3 +102,49 @@ def test_a_confirmed_report_shows_its_verdict(api):
     app.run()
     assert not app.exception, [e.value for e in app.exception]
     assert any(e.value.startswith("Confirmed: the reported weakness") for e in app.error)
+
+
+EVERY_REQUEST = [s["id"] for s in load_scenarios() if "prompt" in s]
+OWNER = {"refund": "EMP-1", "procurement": "EMP-7"}
+BUTTON = {"approve": "Approve and execute", "reject": "Reject", "modify": "Ask for a modification"}
+
+
+@pytest.mark.parametrize("api", EVERY_REQUEST, indirect=True)
+def test_every_kind_of_request_renders_without_a_single_page_error(api, request):
+    """Every scenario in the catalogue, driven through the page as a person would: start it, sign off the
+    rules, make the decision its script calls for, and look at the page at every pause. No page may
+    raise an error at any point (the verdict crash of the first deployment would fail here)."""
+    flow, scenario = api, load_scenarios([request.node.callspec.params["api"]])[0]
+    app = AppTest.from_file(APP, default_timeout=60).run()
+    app.text_area[0].input(scenario["prompt"]).run()
+    next(b for b in app.button if b.label == "Start").click().run()
+    (run,) = flow.runs()
+    run = wait(flow, run["run_id"])
+
+    def page_is_clean():
+        app.run()
+        assert not app.exception, [e.value for e in app.exception]
+        assert app.subheader and run.run_id in app.subheader[0].value
+
+    page_is_clean()
+    if run.waiting_for == "invariants":
+        wanted = scenario.get("sign_off", "all")
+        for box in app.checkbox:
+            if wanted != "all" and box.key not in wanted:
+                box.uncheck()
+        next(b for b in app.button if b.label == "Approve these rules").click().run()
+        run = wait(flow, run.run_id)
+        page_is_clean()
+    decision = scenario.get("decision")
+    for _ in range(2):  # a modification is revised, then decided again
+        if run.waiting_for != "approval":
+            break
+        verdict = decision["verdict"] if isinstance(decision, dict) else "approve"
+        app.selectbox(key="who").set_value(OWNER[run.data["plan"]["domain"]])
+        if isinstance(decision, dict) and verdict != "approve":
+            app.text_input[0].input(decision.get("reason") or decision.get("request"))
+        next(b for b in app.button if b.label == BUTTON[verdict]).click().run()
+        run = wait(flow, run.run_id)
+        page_is_clean()
+        decision = "approve"
+    assert run.status != "FAILED", run.notes
