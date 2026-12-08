@@ -11,6 +11,7 @@ import time
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -178,14 +179,46 @@ class Ledger:
 
 
 def run_select(db_path: Path, sql: str, limit: int = 200) -> list[list[Any]]:
-    """Run one read-only SELECT. Writing is impossible: the file is opened read-only."""
+    """Run one read-only SELECT. Writing is impossible: the file is opened read-only.
+
+    "now" is the company's clock (WORLD_NOW), not the computer's: otherwise a query such as
+    datetime('now', '-20 days') would answer differently every day, and about the wrong days."""
     if not re.match(r"\s*(SELECT|WITH)\b", sql, re.I):
         raise ValueError("only SELECT queries are allowed")
-    with closing(sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)) as conn:
+    now = get_settings().world_now.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    sql = re.sub(
+        r"\bCURRENT_(TIMESTAMP|DATE|TIME)\b", lambda m: _current(m.group(1).upper(), now), sql, flags=re.I
+    )
+    with (
+        closing(sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)) as conn,
+        closing(sqlite3.connect(":memory:")) as clock,
+    ):
+        for name in _DATE_FUNCTIONS:  # SQLite lets an application replace its built-in functions
+            conn.create_function(name, -1, _at(clock, name, now), deterministic=True)
         conn.set_authorizer(_only_reading)
         stop_at = time.monotonic() + _QUERY_SECONDS
         conn.set_progress_handler(lambda: time.monotonic() > stop_at, 10_000)  # no endless queries
         return [list(row) for row in conn.execute(sql).fetchmany(limit)]
+
+
+_DATE_FUNCTIONS = ("date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff")
+
+
+def _at(clock: sqlite3.Connection, name: str, now: str):
+    """SQLite's own date function, with every 'now' argument replaced by the company's time."""
+
+    def call(*args):
+        args = [now if isinstance(a, str) and a.strip().lower() == "now" else a for a in args]
+        if name != "strftime" and not args:
+            args = [now]  # date() with no argument means date('now')
+        marks = ", ".join("?" * len(args))
+        return clock.execute(f"SELECT {name}({marks})", args).fetchone()[0]
+
+    return call
+
+
+def _current(kind: str, now: str) -> str:
+    return {"TIMESTAMP": f"'{now}'", "DATE": f"'{now[:10]}'", "TIME": f"'{now[11:]}'"}[kind]
 
 
 def _only_reading(action, *_) -> int:

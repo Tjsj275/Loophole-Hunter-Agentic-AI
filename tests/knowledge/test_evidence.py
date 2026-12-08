@@ -105,3 +105,26 @@ def test_endless_queries_are_stopped(world_files, monkeypatch):
     endless = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT COUNT(*) FROM n"
     with pytest.raises(sqlite3.OperationalError, match="interrupted"):
         run_select(world_files.db, endless)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT date('now')", "2026-11-20"),
+        ("SELECT datetime('now', '-20 days')", "2026-10-31 04:30:00"),  # WORLD_NOW is 10:00 IST = 04:30 UTC
+        ("SELECT CURRENT_DATE", "2026-11-20"),
+        ("SELECT CURRENT_TIMESTAMP", "2026-11-20 04:30:00"),
+        ("SELECT strftime('%Y-%m', 'NOW')", "2026-11"),
+        ("SELECT date()", "2026-11-20"),
+        ("SELECT date('2026-01-05', '+1 day')", "2026-01-06"),  # ordinary date arithmetic is untouched
+    ],
+)
+def test_now_in_a_query_is_the_companys_clock_not_the_computers(world_files, sql, expected):
+    """Seen live: a model's datetime('now', '-20 days') answered differently every day, so a recorded run
+    stopped replaying the next day, and the model saw data relative to the wrong date."""
+    assert run_select(world_files.db, sql) == [[expected]]
+
+
+def test_the_company_clock_cannot_be_used_to_write(world_files):
+    with pytest.raises(sqlite3.DatabaseError):
+        run_select(world_files.db, "WITH x AS (SELECT date('now')) DELETE FROM orders")

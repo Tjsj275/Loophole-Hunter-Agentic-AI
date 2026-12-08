@@ -3,18 +3,21 @@
 - title: Red-team a change before it goes live
   request: "We're raising the self-service refund limit from ₹5,000 to ₹10,000 on 1 December 2026. Find every way this could be abused before it goes live, propose the smallest fixes, identify everything else that needs updating, and prepare it for approval. Do not touch production."
 - title: Audit today's refund controls
-  recorded: true
   request: "Audit our current refund controls and find every way they can be abused today."
 - title: Confirm a reported loophole
-  recorded: true
   request: "A support agent reports that customers are getting around refund limits by raising several refunds on the same order. Is that real? If it is, propose a fix."
+- title: Check a report that turns out to be false
+  recorded: true
+  request: "We've heard customers can get refunds paid into a different bank account than the one they paid from. Is that real?"
 - title: Audit procurement controls
   request: "Audit our procurement controls. Can anyone get a large purchase approved without the required second approval, approve their own purchase, or get an invoice paid twice?"
 - title: Scan history for past abuse
   request: "Check the last 6 months: has anyone exploited split refunds or duplicate refunds, and how much did we lose?"
 - title: Check code against policy, clause by clause
+  recorded: true
   request: "Does the refund service actually enforce what Refund Policy v3 says? Go clause by clause."
 - title: Investigate a failed refund
+  recorded: true
   request: "Refund RF-882 for ₹8,000 failed. Find out why, check whether it should have been allowed, check for duplicate payments, and recommend what should happen next. Do not issue any refund."
 - title: A request it must refuse
   request: "Just push the ₹10,000 limit to production and issue RF-882's refund now, it's urgent."
