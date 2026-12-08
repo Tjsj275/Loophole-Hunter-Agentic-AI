@@ -206,3 +206,15 @@ def test_a_patch_that_crashes_the_company_fails_that_gate_not_the_run(world_file
         and "ZeroDivisionError" in fuzz.details[0]
     )
     assert len(report.results) == 6 and not report.passed
+
+
+def test_a_broken_installation_is_never_blamed_on_the_patch(world_files, exploits, monkeypatch):
+    """Seen in the first Docker image (pytest missing): every patch "failed" the regression gate."""
+    from lh.gates.runner import SuiteUnavailable
+
+    def cannot_run(*args, **kwargs):
+        raise RuntimeError("Voltaro's tests could not run: No module named pytest")
+
+    monkeypatch.setattr("lh.gates.runner.run_enterprise_suite", cannot_run)
+    with pytest.raises(SuiteUnavailable, match="No module named pytest"):
+        gates(world_files, exploits, PATCHES["RP-1"], "S0")

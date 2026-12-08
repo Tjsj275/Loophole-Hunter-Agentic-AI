@@ -88,13 +88,12 @@ def sidebar(demo: bool) -> None:
             if st.button(label, key=run["run_id"], use_container_width=True):
                 st.session_state["run"] = run["run_id"]
                 st.rerun()
-        if demo and st.button("↺ Reset the demo company", use_container_width=True):
-            call("POST", "/demo/reset")
-            st.success("Every approved change was undone.")
+        if demo:
+            st.caption("Demo mode: every new run starts from the original company.")
 
 
 def new_request(demo: bool) -> None:
-    titles = [e["title"] for e in EXAMPLES]
+    titles = [e["title"] for e in EXAMPLES if e.get("recorded") or not demo]
     chosen = st.selectbox("Start from an example", titles)
     text = next(e["request"] for e in EXAMPLES if e["title"] == chosen)
     if demo:

@@ -73,6 +73,8 @@ def create_app(flow: Workflow | None = None, api_key: str | None = None) -> Fast
 
     @app.post("/runs", status_code=202, dependencies=[Depends(guard)])
     def start(body: NewRun) -> dict:
+        if settings.demo:  # replayed answers fit only the company they were recorded in
+            _restore(flow.production)
         run = flow.create(body.request)
         worker.submit(advance, run.run_id)
         return flow.view(run.run_id)
@@ -105,16 +107,13 @@ def create_app(flow: Workflow | None = None, api_key: str | None = None) -> Fast
         problem = flow.audit.verify()
         return {"intact": problem is None, "problem": problem}
 
-    if settings.demo:
-
-        @app.post("/demo/reset", dependencies=[Depends(guard)])
-        def reset() -> dict:
-            """Demo mode: undo every approved change, so the next visitor starts from the same company."""
-            shutil.rmtree(flow.production)
-            shutil.copytree(settings.world_dir / "configs", flow.production)
-            return {"reset": True}
-
     return app
+
+
+def _restore(production) -> None:
+    """Demo mode: undo every approved change, so each visitor starts from the same company."""
+    shutil.rmtree(production)
+    shutil.copytree(get_settings().world_dir / "configs", production)
 
 
 def _production():

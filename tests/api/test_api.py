@@ -99,3 +99,22 @@ def test_a_crash_outside_the_steps_marks_the_run_failed(world_files, tmp_path):
         run_id = client.post("/runs", json={"request": "check the refund limits"}).json()["run_id"]
         run = settled(client, run_id)
     assert run["status"] == "FAILED" and "KeyError" in run["notes"][-1]
+
+
+def test_in_demo_mode_every_run_starts_from_the_original_company(world_files, tmp_path, monkeypatch):
+    """Replayed answers fit only the company they were recorded in: an earlier visitor's approved
+    change must not leak into the next run (seen in the first Docker test)."""
+    from lh.core.settings import get_settings
+
+    monkeypatch.setenv("LH_DEMO", "true")
+    get_settings.cache_clear()
+    production = tmp_path / "production"
+    production.mkdir()
+    (production / "refund_service.yaml").write_text("changed by an earlier visitor\n", encoding="utf-8")
+    abstain = MockLLM(lambda s, m: '{"intent": "abstain", "reason": "no"}')
+    flow = Workflow(abstain, gt.build_state("S0", tmp_path / "p0"), world_files.db, tmp_path / "state")
+    flow.production = production
+    with TestClient(create_app(flow)) as client:
+        settled(client, client.post("/runs", json={"request": "anything at all"}).json()["run_id"])
+    original = (get_settings().world_dir / "configs" / "refund_service.yaml").read_text(encoding="utf-8")
+    assert (production / "refund_service.yaml").read_text(encoding="utf-8") == original

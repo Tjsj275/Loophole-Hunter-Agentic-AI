@@ -82,6 +82,8 @@ def run_gates(inputs: GateInputs, db_path: Path | None = None, config_dir: Path 
             # a patch that makes Voltaro's code crash fails the gate that found it: never the whole run
             try:
                 stale, regression = _regression(production, candidate, everything)
+            except SuiteUnavailable:
+                raise  # never blame a patch for a broken installation
             except Exception as exc:
                 stale, regression = (), _crashed("regression", exc)
             try:
@@ -190,8 +192,16 @@ def _exploits(box: Sandbox, inputs: GateInputs) -> GateResult:
     )
 
 
+class SuiteUnavailable(RuntimeError):
+    """Voltaro's tests cannot run even on the unchanged company: the installation is broken, not the patch."""
+
+
 def _regression(production: Path, candidate: Path, changes) -> tuple[tuple[str, ...], GateResult]:
-    before, after = run_enterprise_suite(production), run_enterprise_suite(candidate)
+    try:
+        before = run_enterprise_suite(production)
+    except RuntimeError as exc:
+        raise SuiteUnavailable(str(exc)) from exc
+    after = run_enterprise_suite(candidate)
     broken = [test for test, passed in after.items() if not passed and before.get(test, True)]
     stale = tuple(test for test in broken if is_stale(test, changes))
     regressions = [test for test in broken if test not in stale]

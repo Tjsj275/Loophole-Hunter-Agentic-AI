@@ -1,10 +1,12 @@
 # Example requests offered in the web app. In demo mode the model's answers are replayed from
-# recordings, so only these exact requests can run there; live mode accepts any request.
+# recordings, so only the entries marked `recorded: true` run there; live mode accepts any request.
 - title: Red-team a change before it goes live
   request: "We're raising the self-service refund limit from ₹5,000 to ₹10,000 on 1 December 2026. Find every way this could be abused before it goes live, propose the smallest fixes, identify everything else that needs updating, and prepare it for approval. Do not touch production."
 - title: Audit today's refund controls
+  recorded: true
   request: "Audit our current refund controls and find every way they can be abused today."
 - title: Confirm a reported loophole
+  recorded: true
   request: "A support agent reports that customers are getting around refund limits by raising several refunds on the same order. Is that real? If it is, propose a fix."
 - title: Audit procurement controls
   request: "Audit our procurement controls. Can anyone get a large purchase approved without the required second approval, approve their own purchase, or get an invoice paid twice?"
