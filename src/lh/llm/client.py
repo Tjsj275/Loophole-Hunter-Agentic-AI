@@ -328,6 +328,32 @@ class CachedLLM(RecordingLLM):
         return reply
 
 
+@dataclass
+class TokenBudget:
+    """Tokens one job may spend (shared by all the models it creates)."""
+
+    limit: int
+    spent: int = 0
+
+
+class BudgetLLM:
+    """Stops asking the model once a token budget is spent, so the rest of the provider's daily
+    allowance stays free for other work (the live site shares it). It stops like a used-up daily
+    limit (LLMQuotaExhausted): an evaluation ends cleanly and the same command continues later.
+    Only real calls count: put it inside a cache, so replayed answers cost nothing."""
+
+    def __init__(self, inner: LLM, budget: TokenBudget):
+        self.inner, self.budget = inner, budget
+        self.model = getattr(inner, "model", "")
+
+    def complete(self, system: str, messages: Sequence[Message]) -> Reply:
+        if self.budget.spent >= self.budget.limit:
+            raise LLMQuotaExhausted(f"this job's token budget ({self.budget.limit:,}) is spent")
+        reply = self.inner.complete(system, messages)
+        self.budget.spent += reply.input_tokens + reply.output_tokens
+        return reply
+
+
 def _model_name(name: str) -> str:
     return name.lower().removeprefix("models/")
 

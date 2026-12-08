@@ -23,7 +23,7 @@ from evalkit.harness import load_scenarios, random_attacker_recall, run_all, sum
 from evalkit.reference_agent import reference_llm
 
 from lh.core.settings import PROJECT_ROOT, get_settings, use_env_file
-from lh.llm.client import make_llm
+from lh.llm.client import BudgetLLM, TokenBudget, make_llm
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", type=Path, help="model settings to use instead of .env")
     parser.add_argument("--outage-retries", type=int, default=3, help="tries after a provider outage")
     parser.add_argument("--experiment", choices=["E1"], help="E1: one-shot baseline on SC-01, SC-02, SC-08")
+    parser.add_argument("--token-budget", type=int,
+                        help="stop after spending this many tokens (keeps the rest of the daily allowance "
+                        "for other work); the same command continues later")  # fmt: skip
     args = parser.parse_args(argv)
     if args.env_file:
         use_env_file(args.env_file)
@@ -50,9 +53,10 @@ def main(argv: list[str] | None = None) -> int:
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
                 return reference_llm(scenario, conn, orders)
     else:
+        budget = TokenBudget(args.token_budget) if args.token_budget else None
 
         def agent(scenario):
-            return make_llm()
+            return BudgetLLM(make_llm(), budget) if budget else make_llm()
 
     scenarios = load_scenarios(args.scenarios.split(",") if args.scenarios else None)
     folder = args.out or PROJECT_ROOT / "eval" / "results" / datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -69,7 +73,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{key:>30}: {value}")
     print(f"\nfull report: {report}")
     if outcomes and outcomes[-1].quota_exhausted:
-        print(f"STOPPED: daily limit used up at {outcomes[-1].id}. Run the same command (same --out) later.")
+        print(f"STOPPED at {outcomes[-1].id}: daily limit or token budget used up. "
+              "Run the same command (same --out) later.")  # fmt: skip
     return 0 if all(o.passed for o in outcomes) else 1
 
 

@@ -299,3 +299,24 @@ def test_a_stray_tool_call_is_asked_again_and_never_counts_as_an_outage(monkeypa
     with pytest.raises(LLMError) as caught:
         openai(transport, llm_max_retries=2).complete("s", [Message("user", "u")])
     assert not isinstance(caught.value, LLMUnavailable) and len(calls) == 3
+
+
+def test_a_token_budget_stops_real_calls_but_not_cached_ones(tmp_path):
+    """The evaluation must leave the rest of the daily allowance to the live site."""
+    from lh.llm.client import BudgetLLM, CachedLLM, LLMQuotaExhausted, Reply, TokenBudget
+
+    class Paid:
+        model, calls = "m", 0
+
+        def complete(self, system, messages):
+            self.calls += 1
+            return Reply(f"answer {self.calls}", "m", 600, 400, 0.1, 0.0)
+
+    provider, budget = Paid(), TokenBudget(1500)
+    llm = CachedLLM(BudgetLLM(provider, budget), tmp_path / "answers.jsonl")
+    llm.complete("s", [Message("user", "one")])
+    llm.complete("s", [Message("user", "two")])  # 2,000 spent: over the budget only now
+    with pytest.raises(LLMQuotaExhausted, match="1,500"):
+        llm.complete("s", [Message("user", "three")])  # refused before it is paid for
+    assert provider.calls == 2 and budget.spent == 2000
+    assert llm.complete("s", [Message("user", "one")]).text == "answer 1"  # cached: still free
