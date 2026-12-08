@@ -36,7 +36,7 @@ from lh.gates.runner import GateInputs, GateReport, GateResult, run_gates
 from lh.knowledge.evidence import Claim, DocumentQuote, Ledger
 from lh.knowledge.graph import build_graph
 from lh.knowledge.search import HybridSearch
-from lh.llm.client import LLM, LLMError, Meter
+from lh.llm.client import LLM, LLMError, LLMQuotaExhausted, LLMUnavailable, Meter
 from lh.llm.structured import ask
 from lh.sandbox import invariants
 from lh.sandbox.changes import SetConfig, apply_changes, parse_changes
@@ -184,7 +184,7 @@ class Workflow:
                 step(run)
             except LLMError as exc:  # the model failed for good: finish what is safe, execute nothing
                 run.status = RunStatus.PARTIAL
-                run.notes.append(f"{run.step} incomplete: {exc}")
+                run.notes.append(f"{run.step} incomplete: {_provider_problem(exc)}")
                 self.audit.record("step_incomplete", "agent", run=run.run_id, step=run.step, error=str(exc))
             self._count(run, self._meter)  # calls made by a failed step are paid for too
             self._save(run)
@@ -605,6 +605,15 @@ def _plain(value):
     if isinstance(value, date):
         return value.isoformat()
     return value
+
+
+def _provider_problem(exc: LLMError) -> str:
+    """What a person should know when the model fails: whether waiting helps, and how long."""
+    if isinstance(exc, LLMQuotaExhausted):
+        return f"the model's free daily limit is used up; start the request again tomorrow ({exc})"
+    if isinstance(exc, LLMUnavailable):
+        return f"the model provider is not answering; try again later ({exc})"
+    return str(exc)
 
 
 def _now() -> str:

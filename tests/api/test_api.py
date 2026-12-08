@@ -12,7 +12,7 @@ from evalkit.reference_agent import reference_llm
 from fastapi.testclient import TestClient
 
 from lh.api.app import create_app
-from lh.llm.client import MockLLM
+from lh.llm.client import LLMQuotaExhausted, LLMUnavailable, MockLLM
 from lh.workflow.engine import Workflow
 
 SC01 = load_scenarios(["SC-01"])[0]
@@ -118,3 +118,44 @@ def test_in_demo_mode_every_run_starts_from_the_original_company(world_files, tm
         settled(client, client.post("/runs", json={"request": "anything at all"}).json()["run_id"])
     original = (get_settings().world_dir / "configs" / "refund_service.yaml").read_text(encoding="utf-8")
     assert (production / "refund_service.yaml").read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    ("problem", "shown"),
+    [
+        (LLMQuotaExhausted("HTTP 429: tokens per day"), "free daily limit is used up"),
+        (LLMUnavailable("HTTP 503: high demand"), "provider is not answering"),
+    ],
+)
+def test_a_provider_problem_is_explained_in_plain_words(world_files, tmp_path, problem, shown):
+    production = gt.build_state("S0", tmp_path / "production")
+    llm = MockLLM(lambda system, messages: (_ for _ in ()).throw(problem))
+    flow = Workflow(llm, production, world_files.db, tmp_path / "state", fuzz_scenarios=20)
+    with TestClient(create_app(flow)) as client:
+        run_id = client.post("/runs", json={"request": "check the refund limits"}).json()["run_id"]
+        run = settled(client, run_id)
+    assert run["status"] == "PARTIAL" and shown in run["notes"][-1]  # nothing executed
+
+
+@pytest.mark.parametrize(
+    ("variables", "live"),
+    [
+        ({"LH_LLM_PROVIDER": "openai_compat", "LH_LLM_REPLAY": "demo/recording.jsonl"}, False),  # demo
+        ({"LH_LLM_PROVIDER": "openai_compat"}, True),  # a key was added: start.sh drops the replay
+        ({}, False),  # the mock model
+    ],
+)
+def test_health_says_whether_a_real_model_answers(world_files, tmp_path, monkeypatch, variables, live):
+    from lh.core.settings import get_settings
+
+    for name in ("LH_LLM_PROVIDER", "LH_LLM_REPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LH_LLM_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("LH_LLM_MODEL", "some-model")
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+    flow = Workflow(MockLLM([]), gt.build_state("S0", tmp_path / "p"), world_files.db, tmp_path / "state")
+    with TestClient(create_app(flow)) as client:
+        assert client.get("/health").json()["live"] is live
+    get_settings.cache_clear()

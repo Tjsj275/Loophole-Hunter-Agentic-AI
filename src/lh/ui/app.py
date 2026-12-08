@@ -61,6 +61,7 @@ def main() -> None:
     except httpx.HTTPError:
         st.error(f"The API at {API} is not answering. Start it with: uvicorn lh.api.app:app")
         st.stop()
+    replay_only = health["demo"] and not health.get("live")  # only the recorded examples can run
     st.title("🛡️ Loophole Hunter")
     st.caption(
         "Voltaro Electronics (a synthetic company). The model proposes; the sandbox and the gates decide; "
@@ -68,7 +69,9 @@ def main() -> None:
         + (
             " · **demo mode**: the model's answers are replayed from a recorded run; every execution, "
             "gate and check runs for real"
-            if health["demo"]
+            if replay_only
+            else " · **live**: a real model answers; the recorded examples replay for free"
+            if health.get("live")
             else ""
         )  # fmt: skip
     )
@@ -77,7 +80,7 @@ def main() -> None:
     if run_id:
         show(run_id)
     else:
-        new_request(health["demo"])
+        new_request(replay_only)
 
 
 def sidebar(demo: bool) -> None:
@@ -92,7 +95,7 @@ def sidebar(demo: bool) -> None:
                 st.session_state["run"] = run["run_id"]
                 st.rerun()
         if demo:
-            st.caption("Demo mode: every new run starts from the original company.")
+            st.caption("Every new run starts from the original company.")
 
 
 def new_request(demo: bool) -> None:

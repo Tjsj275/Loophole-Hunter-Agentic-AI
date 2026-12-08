@@ -69,7 +69,8 @@ def create_app(flow: Workflow | None = None, api_key: str | None = None) -> Fast
 
     @app.get("/health")
     def health() -> dict:
-        return {"status": "ok", "model": settings.llm_model, "demo": settings.demo}
+        live = settings.llm_replay is None and settings.llm_provider != "mock"
+        return {"status": "ok", "model": settings.llm_model, "demo": settings.demo, "live": live}
 
     @app.post("/runs", status_code=202, dependencies=[Depends(guard)])
     def start(body: NewRun) -> dict:

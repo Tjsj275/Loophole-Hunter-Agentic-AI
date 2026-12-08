@@ -1,4 +1,11 @@
-# Render blueprint: a free web service built from the Dockerfile (demo mode: replayed answers, no key).
+# Render blueprint: a free web service built from the Dockerfile.
+#
+# Without a model key it is a public demo (recorded answers replayed, no key, no password).
+# To make it live (any request, real model), add two SECRET variables in the Render dashboard
+# (Environment tab), never in this file:
+#   LH_LLM_API_KEY   the Groq API key
+#   LH_UI_PASSWORD   the password visitors must type (required in live mode: it protects the quota)
+# Remove both to go back to the public demo.
 services:
   - type: web
     name: loophole-hunter
@@ -10,3 +17,18 @@ services:
         value: openai/gpt-oss-120b   # the model whose recorded answers the demo replays
       - key: LH_API_KEY
         generateValue: true          # the API is internal; the key still guards it
+      # Used only in live mode (Groq free tier: ~8,000 tokens/minute, ~200,000 tokens/day)
+      - key: LH_LLM_PROVIDER
+        value: openai_compat
+      - key: LH_LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LH_LLM_REQUESTS_PER_MINUTE
+        value: "2"
+      - key: LH_LLM_MAX_RETRIES
+        value: "6"
+      - key: LH_LLM_TIMEOUT_S
+        value: "120"
+      - key: LH_LLM_REASONING_EFFORT
+        value: low
+      - key: LH_LLM_MAX_OUTPUT_TOKENS
+        value: "2500"

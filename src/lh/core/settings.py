@@ -23,6 +23,7 @@ class Settings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        env_ignore_empty=True,  # LH_LLM_REPLAY= (emptied in a dashboard) means "not set", not "this folder"
     )
 
     # --- LLM provider (provider-independent; "mock" needs no network or key) ---
