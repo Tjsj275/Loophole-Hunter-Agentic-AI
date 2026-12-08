@@ -17,15 +17,15 @@ from lh.api.app import create_app
 from lh.core.settings import PROJECT_ROOT
 from lh.workflow.engine import Workflow
 
-SC01 = load_scenarios(["SC-01"])[0]
 APP = str(PROJECT_ROOT / "src" / "lh" / "ui" / "app.py")
 
 
 @pytest.fixture
-def api(world_files, tmp_path, monkeypatch):
+def api(world_files, tmp_path, monkeypatch, request):
+    scenario = load_scenarios([getattr(request, "param", "SC-01")])[0]
     production = gt.build_state("S0", tmp_path / "production")
     with closing(sqlite3.connect(f"{world_files.db.as_uri()}?mode=ro", uri=True)) as conn:
-        llm = reference_llm(SC01, conn, world_files.labels["orders"])
+        llm = reference_llm(scenario, conn, world_files.labels["orders"])
     flow = Workflow(llm, production, world_files.db, tmp_path / "state", fuzz_scenarios=20)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -84,3 +84,21 @@ def test_a_password_keeps_everything_hidden(api, monkeypatch):
     assert not app.title
     app.text_input[0].input("open sesame").run()
     assert app.title[0].value.endswith("Loophole Hunter")
+
+
+@pytest.mark.parametrize("api", ["SC-03"], indirect=True)
+def test_a_confirmed_report_shows_its_verdict(api):
+    """Seen on the first deployment: the verdict is a plain word, and the page crashed showing it."""
+    flow = api
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    app.selectbox[0].select("Confirm a reported loophole").run()
+    next(b for b in app.button if b.label == "Start").click().run()
+    (run,) = flow.runs()
+    wait(flow, run["run_id"])
+    app.run()
+    next(b for b in app.button if b.label == "Approve these rules").click().run()
+    run = wait(flow, run["run_id"])
+    assert run.data["verdict"] == "CONFIRMED"
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    assert any(e.value.startswith("Confirmed: the reported weakness") for e in app.error)

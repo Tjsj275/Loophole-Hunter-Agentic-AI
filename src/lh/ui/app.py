@@ -146,14 +146,31 @@ def show(run_id: str) -> None:
         "verification",
     ):
         if key in data:
-            st.markdown(f"### {key.capitalize()}")
-            st.json(data[key])
+            result(key, data[key])
     cost = data.get("cost", {})
     st.caption(f"Model calls {cost.get('calls', 0)} · tokens {cost.get('tokens', 0):,} · "
                f"cost ${cost.get('usd', 0):.4f}")  # fmt: skip
     with st.expander("Audit trail (hash-chained)"):
         for entry in call("GET", f"/runs/{run_id}/audit") or []:
             st.text(f"{entry['at'][:19]}  {entry['actor']:<12} {entry['event']}")
+
+
+VERDICTS = {
+    "CONFIRMED": (st.error, "Confirmed: the reported weakness really works in the sandbox."),
+    "NOT_REPRODUCED": (st.success, "Not reproduced: no attack could make the reported weakness happen."),
+}
+
+
+def result(key: str, value) -> None:
+    """A section of the answer. Plain values are text: st.json would try to parse a string as JSON."""
+    st.markdown(f"### {key.replace('_', ' ').capitalize()}")
+    if key == "verdict" and value in VERDICTS:
+        show_as, text = VERDICTS[value]
+        show_as(text)
+    elif isinstance(value, (dict, list)):
+        st.json(value)
+    else:
+        st.write(str(value))
 
 
 def progress(run: dict, plan: dict) -> None:
