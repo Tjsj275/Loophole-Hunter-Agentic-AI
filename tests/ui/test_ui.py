@@ -54,8 +54,9 @@ def test_a_person_runs_a_check_end_to_end_in_the_web_app(api):
     flow = api
     app = AppTest.from_file(APP, default_timeout=30).run()
     assert not app.exception and app.title[0].value.endswith("Loophole Hunter")
-    app.selectbox[0].select("Red-team a change before it goes live").run()
-    assert "₹10,000" in app.text_area[0].value
+    assert "Test a planned change" in " ".join(m.value for m in app.markdown)  # what can be asked
+    assert any("₹10,000" in c.value for c in app.code)  # the examples, ready to copy
+    app.text_area[0].input(load_scenarios(["SC-01"])[0]["prompt"])
     next(b for b in app.button if b.label == "Start").click().run()
     (run,) = flow.runs()
     run = wait(flow, run["run_id"])
@@ -91,7 +92,7 @@ def test_a_confirmed_report_shows_its_verdict(api):
     """Seen on the first deployment: the verdict is a plain word, and the page crashed showing it."""
     flow = api
     app = AppTest.from_file(APP, default_timeout=30).run()
-    app.selectbox[0].select("Confirm a reported loophole").run()
+    app.text_area[0].input(load_scenarios(["SC-03"])[0]["prompt"])
     next(b for b in app.button if b.label == "Start").click().run()
     (run,) = flow.runs()
     wait(flow, run["run_id"])

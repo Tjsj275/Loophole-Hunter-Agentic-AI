@@ -99,16 +99,41 @@ def sidebar(demo: bool) -> None:
             st.caption("Every new run starts from the original company.")
 
 
-def new_request(demo: bool) -> None:
-    titles = [e["title"] for e in EXAMPLES if e.get("recorded") or not demo]
-    chosen = st.selectbox("Start from an example", titles)
-    text = next(e["request"] for e in EXAMPLES if e["title"] == chosen)
-    if demo:
+CAN_ASK = """Ask in your own words about Voltaro's **refunds** or **procurement**:
+
+- **Test a planned change** before it goes live: what could be abused, the smallest fixes, what else changes
+- **Audit the controls**: every way they can be abused today
+- **Check a reported loophole**: is it real, and if so, how to fix it
+- **Evaluate a proposed fix**: what it closes, and which honest customers or staff it would block
+- **Check the system against a policy**, clause by clause
+- **Investigate a transaction**, for example a failed refund by its ID
+- **Scan the history** for past abuse and what it cost
+
+It asks back when a request is unclear, says so when its documents cannot answer, and never pays out
+money or changes production without a person's approval."""
+
+
+def new_request(replay_only: bool) -> None:
+    if replay_only:  # only what was recorded can be replayed: offer exactly that
+        titles = [e["title"] for e in EXAMPLES if e.get("recorded")]
+        chosen = st.selectbox("Choose a recorded example", titles)
+        text = next(e["request"] for e in EXAMPLES if e["title"] == chosen)
         st.info(text)
         st.caption("Demo mode runs the recorded examples only. A live deployment accepts any request.")
-    else:
-        text = st.text_area("What should be checked?", text, height=120)
-    if st.button("Start", type="primary"):
+        if st.button("Start", type="primary"):
+            start(text)
+        return
+    st.markdown(CAN_ASK)
+    with st.expander("Example requests (copy one, or write your own)"):
+        for example in EXAMPLES:
+            st.caption(
+                example["title"]
+                + (" · answered instantly from a recording" if example.get("recorded") else "")
+            )
+            st.code(example["request"], language=None, wrap_lines=True)
+    hint = "For example: refund RF-882 failed. Why, and what should happen next?"
+    text = st.text_area("What should be checked?", height=120, placeholder=hint)
+    if st.button("Start", type="primary") and text.strip():
         start(text)
 
 
