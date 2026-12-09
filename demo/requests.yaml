@@ -1,10 +1,13 @@
 # Example requests offered in the web app. In demo mode the model's answers are replayed from
 # recordings, so only the entries marked `recorded: true` run there; live mode accepts any request.
+# The recorded answers are gpt-oss-120b's unless the title says otherwise.
 - title: Red-team a change before it goes live
   request: "We're raising the self-service refund limit from ₹5,000 to ₹10,000 on 1 December 2026. Find every way this could be abused before it goes live, propose the smallest fixes, identify everything else that needs updating, and prepare it for approval. Do not touch production."
-- title: Audit today's refund controls
+- title: Audit today's refund controls (recorded with gpt-oss-20b; includes the approval step)
+  recorded: true
   request: "Audit our current refund controls and find every way they can be abused today."
 - title: Confirm a reported loophole
+  recorded: true
   request: "A support agent reports that customers are getting around refund limits by raising several refunds on the same order. Is that real? If it is, propose a fix."
 - title: Check a report that turns out to be false
   recorded: true

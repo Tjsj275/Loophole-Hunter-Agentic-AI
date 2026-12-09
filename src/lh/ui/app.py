@@ -62,6 +62,7 @@ def main() -> None:
         st.error(f"The API at {API} is not answering. Start it with: uvicorn lh.api.app:app")
         st.stop()
     replay_only = health["demo"] and not health.get("live")  # only the recorded examples can run
+    st.session_state["replay_only"] = replay_only
     st.title("🛡️ Loophole Hunter")
     st.caption(
         "Voltaro Electronics (a synthetic company). The model proposes; the sandbox and the gates decide; "
@@ -108,10 +109,38 @@ def new_request(demo: bool) -> None:
     else:
         text = st.text_area("What should be checked?", text, height=120)
     if st.button("Start", type="primary"):
-        run = call("POST", "/runs", json={"request": text})
-        if run:
-            st.session_state["run"] = run["run_id"]
-            st.rerun()
+        start(text)
+
+
+def start(text: str) -> None:
+    run = call("POST", "/runs", json={"request": text})
+    if run:
+        st.session_state["run"] = run["run_id"]
+        st.rerun()
+
+
+def follow_up(run: dict) -> None:
+    """A run that asked back, declined or stopped is answered or retried here, without retyping it.
+    The answer starts a new run with the whole conversation, so the planner reads it in context.
+    Not in a replay-only demo: an answer nobody recorded cannot be replayed."""
+    if run["waiting_for"]:
+        return
+    if st.session_state.get("replay_only"):
+        if run["status"] in ("NEEDS_CLARIFICATION", "ABSTAINED", "PARTIAL", "FAILED"):
+            st.caption("The demo replays recorded answers only, so it cannot take a new answer or a changed "
+                       "request. The live version (with a model key) can.")  # fmt: skip
+        return
+    if run["status"] == "NEEDS_CLARIFICATION":
+        with st.form(f"answer-{run['run_id']}"):
+            answer = st.text_input("Your answer", placeholder="for example: RF-882")
+            if st.form_submit_button("Continue with this answer", type="primary") and answer.strip():
+                asked = " ".join(run["notes"])
+                start(f"{run['request']}\n\n(You asked: {asked})\nMy answer: {answer.strip()}"[:2000])
+    elif run["status"] in ("ABSTAINED", "PARTIAL", "FAILED"):
+        with st.form(f"again-{run['run_id']}"):
+            text = st.text_area("Change the request and try again", run["request"], height=100)
+            if st.form_submit_button("Start again"):
+                start(text)
 
 
 @st.fragment(run_every=3)
@@ -128,7 +157,9 @@ def show(run_id: str) -> None:
     if "verdict" in data:  # the answer first
         verdict(data["verdict"])
     for note in run["notes"]:  # yellow only when something went wrong; findings are information
-        (st.warning if any(p in note.lower() for p in PROBLEMS) else st.info)(note)
+        asking = run["status"] == "NEEDS_CLARIFICATION"  # a question is a question, whatever its words
+        (st.warning if not asking and any(p in note.lower() for p in PROBLEMS) else st.info)(note)
+    follow_up(run)
     if plan:
         with st.expander("The plan", expanded=False):
             st.json(plan)

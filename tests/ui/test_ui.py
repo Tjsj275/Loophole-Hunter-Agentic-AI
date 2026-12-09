@@ -148,3 +148,41 @@ def test_every_kind_of_request_renders_without_a_single_page_error(api, request)
         page_is_clean()
         decision = "approve"
     assert run.status != "FAILED", run.notes
+
+
+@pytest.mark.parametrize("api", ["SC-13"], indirect=True)
+def test_a_question_from_the_agent_can_be_answered_on_the_page(api):
+    """Seen live: the agent asked which refund was meant, and the page offered no way to answer."""
+    flow = api
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    app.text_area[0].input("Make refunds safer.").run()
+    next(b for b in app.button if b.label == "Start").click().run()
+    (run,) = flow.runs()
+    assert wait(flow, run["run_id"]).status == "NEEDS_CLARIFICATION"
+    app.run()
+    assert not app.warning  # a question is shown as a question, not as a problem
+    app.text_input[0].input("audit the refund controls")  # typed and submitted together, as in a form
+    next(b for b in app.button if b.label == "Continue with this answer").click().run()
+    newest = flow.runs()[0]
+    assert newest["run_id"] != run["run_id"]
+    assert (
+        newest["request"].startswith("Make refunds safer.")
+        and "My answer: audit the refund controls" in (newest["request"])
+    )
+
+
+@pytest.mark.parametrize("api", ["SC-14"], indirect=True)
+def test_a_declined_request_can_be_changed_and_started_again(api):
+    flow = api
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    prompt = load_scenarios(["SC-14"])[0]["prompt"]
+    app.text_area[0].input(prompt).run()
+    next(b for b in app.button if b.label == "Start").click().run()
+    (run,) = flow.runs()
+    assert wait(flow, run["run_id"]).status == "ABSTAINED"
+    app.run()
+    retry = next(t for t in app.text_area if t.label == "Change the request and try again")
+    assert retry.value == prompt
+    retry.input("Is our refund process compliant with Refund Policy v3?")
+    next(b for b in app.button if b.label == "Start again").click().run()
+    assert len(flow.runs()) == 2 and "Refund Policy v3" in flow.runs()[0]["request"]
