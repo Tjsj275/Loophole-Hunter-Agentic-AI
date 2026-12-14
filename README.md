@@ -109,9 +109,6 @@ keeps strangers from spending the free quota. Remove both secrets to return to t
 ## Layout
 
 ```
-# Project Structure
-
-```text
 .
 ├── src/
 │   └── lh/
@@ -141,24 +138,4 @@ keeps strangers from spending the free quota. Remove both secrets to return to t
 ├── eval/                     # Ground truth for the 17 evaluation scenarios
 │
 └── tests/                    # Unit, integration, API, and web-app tests
-```
-
-## Architecture Overview
-
-| Directory | Responsibility |
-|---|---|
-| `src/lh/agents/` | Specialized agents for planning, attacking, defending, investigation, conformance, exposure, and approval packaging. |
-| `src/lh/sandbox/` | Isolated, disposable environments for testing company changes against business rules. |
-| `src/lh/gates/` | Six mandatory validation checks that every proposed fix must pass. |
-| `src/lh/knowledge/` | Knowledge ingestion, injection quarantine, hybrid retrieval, knowledge graph, and evidence tracking. |
-| `src/lh/control/` | Risk-aware tool governance, signed approvals, and tamper-evident audit logging. |
-| `src/lh/workflow/` | Resumable execution pipeline from planning through verification. |
-| `src/lh/llm/` | Provider-independent LLM infrastructure with reliability, caching, replay, and budget controls. |
-| `src/lh/api/` | FastAPI backend and service endpoints. |
-| `src/lh/ui/` | Streamlit-based user interface. |
-| `world/voltaro/` | Target company environment, including documents, configurations, source code, and tests. |
-| `tools/` | Internal world-generation and evaluation utilities, excluded from production and agent access. |
-| `eval/` | Evaluation ground truth covering 17 scenarios. |
-| `tests/` | Unit, integration, API, and UI test suites. |
-
 ```
