@@ -109,17 +109,56 @@ keeps strangers from spending the free quota. Remove both secrets to return to t
 ## Layout
 
 ```
-src/lh/
-  agents/      planner, attacker, defender, conformance, investigation, exposure, approval package
-  sandbox/     throw-away copies of the company, the oracle (business rules), scenario executor
-  gates/       the six checks every fix must pass
-  knowledge/   documents (with injection quarantine), hybrid search, knowledge graph, evidence ledger
-  control/     tool registry with risk classes, signed approval tokens, hash-chained audit log
-  workflow/    the resumable run: plan, sign-off, attack, defend, package, approval, execute, verify
-  llm/         provider-independent client: rate limits, retries, record/replay, cache, token budget
-  api/, ui/    FastAPI service and Streamlit web app
-world/         Voltaro: documents, configs, its own code and tests (the database is generated)
-tools/         world generator and evaluation harness (never shipped, never shown to the agents)
-eval/          ground truth for the 17 evaluation scenarios
-tests/         unit, integration, API and web-app tests
+# Project Structure
+
+```text
+.
+├── src/
+│   └── lh/
+│       ├── agents/          # Planner, attacker, defender, conformance, investigation,
+│       │                    # exposure, and approval package agents
+│       ├── sandbox/         # Throw-away copies of the company, the oracle (business
+│       │                    # rules), and the scenario executor
+│       ├── gates/            # The six checks every fix must pass
+│       ├── knowledge/        # Documents (with injection quarantine), hybrid search,
+│       │                    # knowledge graph, and evidence ledger
+│       ├── control/          # Tool registry with risk classes, signed approval tokens,
+│       │                    # and hash-chained audit log
+│       ├── workflow/         # Resumable workflow: plan, sign-off, attack, defend,
+│       │                    # package, approval, execute, and verify
+│       ├── llm/              # Provider-independent client: rate limits, retries,
+│       │                    # record/replay, cache, and token budget
+│       ├── api/              # FastAPI service
+│       └── ui/               # Streamlit web application
+│
+├── world/
+│   └── voltaro/              # Voltaro: documents, configs, its own code and tests
+│                              # (database is generated)
+│
+├── tools/                    # World generator and evaluation harness
+│                              # (never shipped or exposed to agents)
+│
+├── eval/                     # Ground truth for the 17 evaluation scenarios
+│
+└── tests/                    # Unit, integration, API, and web-app tests
+```
+
+## Architecture Overview
+
+| Directory | Responsibility |
+|---|---|
+| `src/lh/agents/` | Specialized agents for planning, attacking, defending, investigation, conformance, exposure, and approval packaging. |
+| `src/lh/sandbox/` | Isolated, disposable environments for testing company changes against business rules. |
+| `src/lh/gates/` | Six mandatory validation checks that every proposed fix must pass. |
+| `src/lh/knowledge/` | Knowledge ingestion, injection quarantine, hybrid retrieval, knowledge graph, and evidence tracking. |
+| `src/lh/control/` | Risk-aware tool governance, signed approvals, and tamper-evident audit logging. |
+| `src/lh/workflow/` | Resumable execution pipeline from planning through verification. |
+| `src/lh/llm/` | Provider-independent LLM infrastructure with reliability, caching, replay, and budget controls. |
+| `src/lh/api/` | FastAPI backend and service endpoints. |
+| `src/lh/ui/` | Streamlit-based user interface. |
+| `world/voltaro/` | Target company environment, including documents, configurations, source code, and tests. |
+| `tools/` | Internal world-generation and evaluation utilities, excluded from production and agent access. |
+| `eval/` | Evaluation ground truth covering 17 scenarios. |
+| `tests/` | Unit, integration, API, and UI test suites. |
+
 ```
